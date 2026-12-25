@@ -12,7 +12,7 @@ import type { FileItem, Item, NoteItem, SecretItem } from "./types";
 import RichEditor from "./editor/RichEditor";
 import SyncPanel from "./SyncPanel";
 import { autoSync, type AutoSyncStatus } from "./auto-sync";
-import type { ConflictChoice } from "./sync";
+import { recordLocalVaultModified, type ConflictChoice } from "./sync";
 import myVaultLogo from "./assets/myvault-logo.png";
 import {
   PREVIEW_CAPS,
@@ -322,14 +322,17 @@ export default function App() {
         unlocked: screenRef.current === "main",
         editing: draftRef.current !== null,
       }),
-      onVaultReplaced: (message) => {
+      onVaultReplaced: (message, silent) => {
         if (screenRef.current === "main") void doLock();
         else setScreen("unlock");
-        flash(
-          message.includes("Unlock")
-            ? message
-            : "Vault updated from GitHub. Unlock with your master password.",
-        );
+        // Most-recent-wins auto-resolution: no notice/toast. The vault
+        // simply locks; Settings sync status reflects what happened.
+        if (!silent)
+          flash(
+            message.includes("Unlock")
+              ? message
+              : "Vault updated from GitHub. Unlock with your master password.",
+          );
       },
       onConflict: () =>
         new Promise<ConflictChoice>((resolve) => {
@@ -419,6 +422,7 @@ export default function App() {
         throw new Error("Use a master password of at least 10 characters.");
       if (password !== password2) throw new Error("Passwords do not match.");
       const recovery = await backend.createVault(password);
+      recordLocalVaultModified();
       setRecoveryToShow(recovery);
       setPassword("");
       setPassword2("");
@@ -811,6 +815,7 @@ export default function App() {
                 )
                   return;
                 await backend.importBackup();
+                recordLocalVaultModified();
                 setScreen((await backend.vaultExists()) ? "unlock" : "setup");
                 flash("Encrypted backup imported. Unlock to continue.");
               })
@@ -1002,6 +1007,7 @@ export default function App() {
                   )
                     return;
                   await backend.importBackup();
+                  recordLocalVaultModified();
                   await doLock();
                   flash("Backup imported. Unlock with its password.");
                 })
@@ -1011,9 +1017,10 @@ export default function App() {
             </button>
           </div>
           <SyncPanel
-            onVaultReplaced={() => {
+            onVaultReplaced={(silent) => {
               void doLock();
-              flash("Vault pulled from GitHub. Unlock with your master password.");
+              if (!silent)
+                flash("Vault pulled from GitHub. Unlock with your master password.");
             }}
           />
           <h3>Change master password</h3>
@@ -1326,8 +1333,11 @@ export default function App() {
           <div className="modal card" role="dialog" aria-modal="true">
             <h2>Sync conflict</h2>
             <p className="muted">
-              Both this device and GitHub changed since the last sync.
-              Auto-sync has overwritten nothing. Choose what to do:
+              Both this device and GitHub changed since the last sync, and
+              the most recent version could not be determined safely (the
+              change times are too close together or unknown, or conflict
+              mode is set to “Ask me”). Auto-sync has overwritten nothing.
+              Choose what to do:
             </p>
             <div className="conflict-actions">
               <button

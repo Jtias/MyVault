@@ -6,9 +6,11 @@
 //   sync baseline (syncNow's "pull" decision), never while a note or
 //   secret is open for editing, and the previous local vault is kept
 //   as a backup by backend.replaceVaultText before replacing.
-// - Both-sides-changed is a conflict: modal when unlocked and not
-//   editing, otherwise deferred with a visible status. Never a silent
-//   overwrite in either direction.
+// - Both-sides-changed is a conflict: most-recent-wins resolves it
+//   silently (status only, no notice) when timestamps are trustworthy
+//   and clearly apart, keeping the losing version as a backup;
+//   near-equal/unreliable timestamps or "ask" mode show the modal when
+//   unlocked and not editing, otherwise defer with a visible status.
 // - Locked: no auto-push. An auto-pull check before unlock may replace
 //   the encrypted vault file (validated + local backup kept) and the
 //   user is notified; decryption still needs the master password.
@@ -23,6 +25,7 @@ import {
   classifySyncError,
   loadSavedToken,
   loadSettings,
+  recordLocalVaultModified,
   loadSyncState,
   syncNow,
   validateSettings,
@@ -224,8 +227,10 @@ export interface AutoSyncContext {
 
 export interface AutoSyncHooks {
   getContext: () => AutoSyncContext;
-  /** Local vault was replaced by a pull: lock/reload UI + notify. */
-  onVaultReplaced: (message: string) => void;
+  /** Local vault was replaced by a pull: lock/reload UI. `silent` is
+   *  true for most-recent-wins auto-resolution: lock without any
+   *  notice/toast (status in Settings reflects it). */
+  onVaultReplaced: (message: string, silent?: boolean) => void;
   /** Show the conflict modal (only called unlocked + not editing). */
   onConflict: () => Promise<ConflictChoice>;
   /** One-off user notice (pull done, conflict waiting, auth paused). */
@@ -376,6 +381,9 @@ class AutoSyncController {
   notifyVaultChanged() {
     const ctx = this.hooks?.getContext();
     if (!ctx?.unlocked) return; // never auto-push from locked state
+    // Timestamp the local change for most-recent-wins, even if
+    // auto-sync cannot run right now (off / token not remembered).
+    recordLocalVaultModified();
     if (!this.availability().ok) {
       this.refreshIdleStatus();
       return;
@@ -528,8 +536,11 @@ class AutoSyncController {
         // user started editing in the meantime.
         confirmPullOverwrite: async () =>
           !(this.hooks?.getContext().editing ?? false),
-        // Auto-sync never force-pushes and never prompts about size;
-        // both need an explicit manual sync.
+        // Auto-sync never force-pushes on a guess and never prompts
+        // about size; both need an explicit manual sync. (Most-recent-
+        // wins resolution does not use confirmForcePush: it only runs
+        // with trustworthy, clearly-apart timestamps, and the losing
+        // remote version stays in repo commit history.)
         confirmForcePush: async () => false,
         confirmLargePush: async () => false,
         onConflict: async () => {
@@ -565,13 +576,14 @@ class AutoSyncController {
         return;
       }
       if (outcome.action === "cancelled") {
-        // Conflict deferred, pull declined due to editing, or a large
-        // vault needing manual confirmation.
+        // Conflict deferred (ask mode / timestamps too close to call),
+        // pull declined due to editing, or a large vault needing
+        // manual confirmation.
         this.setStatus({
           phase: this.conflictDeferred ? "conflict" : "deferred",
           message: this.conflictDeferred
             ? "Sync conflict waiting — open Settings and run Sync now to resolve it. Nothing was overwritten."
-            : "Auto-sync deferred. Open Settings and run Sync now if this persists.",
+            : outcome.message,
         });
         if (this.conflictDeferred)
           this.hooks?.onNotice(
@@ -583,8 +595,11 @@ class AutoSyncController {
       const state = loadSyncState(settings);
       this.setStatus({
         phase: "idle",
-        message:
-          outcome.action === "pushed"
+        // Auto-resolution is reflected here (Settings status) only —
+        // no notice/toast is shown for it.
+        message: outcome.resolution
+          ? `Auto-sync: ${outcome.message}`
+          : outcome.action === "pushed"
             ? "Auto-sync: pushed to GitHub."
             : outcome.action === "pulled"
               ? "Auto-sync: pulled the newer vault from GitHub."
@@ -592,7 +607,8 @@ class AutoSyncController {
         lastSuccessAt: state?.lastSyncAt ?? Date.now(),
         lastAction: state?.lastAction ?? outcome.action,
       });
-      if (outcome.replacedLocal) this.hooks?.onVaultReplaced(outcome.message);
+      if (outcome.replacedLocal)
+        this.hooks?.onVaultReplaced(outcome.message, !!outcome.resolution);
       void reason;
     } catch (e) {
       const kind = classifySyncError(e);

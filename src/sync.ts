@@ -6,8 +6,11 @@
 // connect-src as well as by this code, which builds every URL from a
 // fixed host). Manual sync lives here; auto-sync scheduling (debounce,
 // periodic checks, backoff, cross-tab lock) lives in auto-sync.ts and
-// reuses the same decision/conflict logic, so neither path can silently
-// overwrite the other side.
+// reuses the same decision/conflict logic. Conflicts resolve by
+// most-recent-wins when both timestamps are trustworthy and clearly
+// apart (the losing version is always kept as a backup); otherwise
+// the user is asked. Auto-resolution is silent — no notice/toast, only
+// the sync status / last-sync line in Settings reflects it.
 
 import { parseVaultFile } from "./vault-web";
 
@@ -22,6 +25,18 @@ export interface SyncSettings {
    *  configured AND the token is remembered on this device (otherwise
    *  there is no token available after lock/restart). */
   autoSync: boolean;
+  /** Conflict handling: "recent" = most-recent version wins
+   *  automatically (default); "ask" = always show the conflict modal. */
+  conflictMode: "recent" | "ask";
+}
+
+export interface SyncResolution {
+  at: number;
+  winner: "local" | "remote";
+  localModifiedAt: number;
+  remoteModifiedAt: number;
+  /** Where the losing version was kept. */
+  backup: string;
 }
 
 export interface SyncState {
@@ -33,6 +48,13 @@ export interface SyncState {
   localHash: string;
   lastSyncAt: number;
   lastAction: string;
+  /** When the synced vault content was last modified on its device. */
+  localModifiedAt?: number | null;
+  /** Modification time of the remote vault file (see
+   *  GitHubSyncClient.getRemoteModifiedAt). */
+  remoteModifiedAt?: number | null;
+  /** Most recent automatic conflict resolution, for Settings status. */
+  lastResolution?: SyncResolution | null;
 }
 
 export const DEFAULT_SETTINGS: SyncSettings = {
@@ -42,7 +64,12 @@ export const DEFAULT_SETTINGS: SyncSettings = {
   path: "vault.evault.json",
   rememberToken: false,
   autoSync: true,
+  conflictMode: "recent",
 };
+
+/** Timestamps closer than this are treated as unresolvable (clock skew
+ *  between devices / GitHub) and fall back to asking the user. */
+export const CONFLICT_RECENCY_WINDOW_MS = 60_000;
 
 /** GitHub rejects files of 100 MB or more in a normal repo. */
 export const GITHUB_FILE_LIMIT_BYTES = 100 * 1024 * 1024;
@@ -53,6 +80,7 @@ export const SYNC_WARN_BYTES = 50 * 1024 * 1024;
 const SETTINGS_KEY = "myvault-sync-settings-v1";
 const TOKEN_KEY = "myvault-sync-token-v1";
 const STATE_KEY = "myvault-sync-state-v1";
+const LOCAL_MODIFIED_KEY = "myvault-local-vault-modified-v1";
 
 function storage(): Storage | null {
   try {
@@ -75,6 +103,8 @@ export function loadSettings(): SyncSettings {
       rememberToken: parsed.rememberToken === true,
       // Settings saved before auto-sync existed have no flag: default on.
       autoSync: parsed.autoSync !== false,
+      // Settings saved before conflict modes existed: most-recent wins.
+      conflictMode: parsed.conflictMode === "ask" ? "ask" : "recent",
     };
   } catch {
     return { ...DEFAULT_SETTINGS };
@@ -138,6 +168,56 @@ export function saveSyncState(state: SyncState): void {
   } catch {
     /* storage unavailable: next sync treats it as no baseline (conflict-safe) */
   }
+}
+
+/** Record when the local vault content last changed on this device.
+ *  Called on every local mutation (even when auto-sync is off or the
+ *  token is not remembered) so a later conflict can compare recency.
+ *  Stored outside the encrypted vault; it is a timestamp only. */
+export function recordLocalVaultModified(at: number = Date.now()): void {
+  try {
+    storage()?.setItem(LOCAL_MODIFIED_KEY, JSON.stringify({ at }));
+  } catch {
+    /* storage unavailable: conflicts fall back to asking */
+  }
+}
+
+export function loadLocalVaultModifiedAt(): number | null {
+  try {
+    const raw = storage()?.getItem(LOCAL_MODIFIED_KEY);
+    if (!raw) return null;
+    const at = (JSON.parse(raw) as { at?: unknown }).at;
+    return typeof at === "number" && Number.isFinite(at) && at > 0 ? at : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Local modification time trustworthy for conflict comparison, or
+ *  null. With a baseline, the record must postdate the last sync —
+ *  an older record describes the baseline content, not the current
+ *  (changed) local vault, e.g. edits made before this tracking
+ *  existed or a device clock moved backwards. */
+export function reliableLocalModifiedAt(state: SyncState | null): number | null {
+  const at = loadLocalVaultModifiedAt();
+  if (at === null) return null;
+  if (state && at <= state.lastSyncAt) return null;
+  return at;
+}
+
+/** Most-recent-wins decision (pure; unit-tested). Returns the winning
+ *  side only when both timestamps exist and differ by more than the
+ *  clock-skew window; otherwise null = ask the user, never guess. */
+export function resolveConflictByRecency(
+  localModifiedAt: number | null,
+  remoteModifiedAt: number | null,
+  windowMs: number = CONFLICT_RECENCY_WINDOW_MS,
+): "local" | "remote" | null {
+  const valid = (t: number | null): t is number =>
+    typeof t === "number" && Number.isFinite(t) && t > 0;
+  if (!valid(localModifiedAt) || !valid(remoteModifiedAt)) return null;
+  if (Math.abs(localModifiedAt - remoteModifiedAt) <= windowMs) return null;
+  return localModifiedAt > remoteModifiedAt ? "local" : "remote";
 }
 
 export function validateSettings(s: SyncSettings): void {
@@ -454,10 +534,68 @@ export class GitHubSyncClient {
     return { sha: data.sha, size, text };
   }
 
+  /** Modification time of the remote vault file, or null when it cannot
+   *  be determined (no commits, API refusal, unparsable dates) — the
+   *  caller then falls back to asking instead of guessing.
+   *
+   *  Source: the latest commit touching the file. Pushes from this app
+   *  carry the pushing device's content-modification time in the commit
+   *  message ("MyVault sync <ISO time>"), which is the truest "when was
+   *  this version made"; older/manual commits fall back to the GitHub
+   *  committer/author date (when it was pushed, which can be later than
+   *  when it was edited if that device was offline). */
+  async getRemoteModifiedAt(): Promise<number | null> {
+    try {
+      const { branch, path } = this.settings;
+      const url =
+        `${this.url("/commits")}?sha=${encodeURIComponent(branch)}` +
+        `&path=${encodeURIComponent(path)}&per_page=1`;
+      const response = await this.request(url, { method: "GET" });
+      if (!response.ok) {
+        await response.text().catch(() => "");
+        return null;
+      }
+      const data = (await response.json()) as Array<{
+        commit?: {
+          message?: string;
+          author?: { date?: string };
+          committer?: { date?: string };
+        };
+      }>;
+      const commit = Array.isArray(data) ? data[0]?.commit : undefined;
+      if (!commit) return null;
+      const fromMessage =
+        typeof commit.message === "string"
+          ? commit.message.match(
+              /^MyVault sync (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/,
+            )?.[1]
+          : undefined;
+      for (const candidate of [
+        fromMessage,
+        commit.committer?.date,
+        commit.author?.date,
+      ]) {
+        if (typeof candidate === "string") {
+          const at = Date.parse(candidate);
+          if (Number.isFinite(at) && at > 0) return at;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Create or update the remote file. `sha` is required by GitHub when
    *  updating; omitting it on an existing file fails rather than
-   *  silently overwriting, which is the behaviour we want. */
-  async putRemoteFile(text: string, sha: string | null): Promise<string> {
+   *  silently overwriting, which is the behaviour we want.
+   *  `modifiedAt` (when this vault content was made on this device) is
+   *  recorded in the commit message for most-recent-wins comparisons. */
+  async putRemoteFile(
+    text: string,
+    sha: string | null,
+    modifiedAt?: number | null,
+  ): Promise<{ sha: string; modifiedAt: number | null }> {
     const bytes = new TextEncoder().encode(text).length;
     if (bytes >= GITHUB_FILE_LIMIT_BYTES)
       throw new GitHubSyncError(
@@ -466,7 +604,12 @@ export class GitHubSyncClient {
     const { branch, path } = this.settings;
     const encodedPath = path.split("/").map(encodeURIComponent).join("/");
     const body: Record<string, string> = {
-      message: "MyVault sync",
+      message:
+        typeof modifiedAt === "number" &&
+        Number.isFinite(modifiedAt) &&
+        modifiedAt > 0
+          ? `MyVault sync ${new Date(modifiedAt).toISOString()}`
+          : "MyVault sync",
       content: textToBase64(text),
       branch,
     };
@@ -478,11 +621,39 @@ export class GitHubSyncClient {
     });
     if (!response.ok)
       throw apiError(response.status, response.headers, await response.text());
-    const data = (await response.json()) as { content?: { sha?: string } };
+    const data = (await response.json()) as {
+      content?: { sha?: string };
+      commit?: {
+        author?: { date?: string };
+        committer?: { date?: string };
+      };
+    };
     const newSha = data.content?.sha;
     if (typeof newSha !== "string")
       throw new GitHubSyncError("GitHub accepted the upload but returned no file SHA.");
-    return newSha;
+    // The content's own modification time is what future comparisons
+    // use (it is in the commit message); fall back to GitHub's commit
+    // date, then to the caller's timestamp.
+    let commitAt: number | null = null;
+    for (const candidate of [
+      data.commit?.committer?.date,
+      data.commit?.author?.date,
+    ]) {
+      if (typeof candidate === "string") {
+        const at = Date.parse(candidate);
+        if (Number.isFinite(at) && at > 0) {
+          commitAt = at;
+          break;
+        }
+      }
+    }
+    return {
+      sha: newSha,
+      modifiedAt:
+        typeof modifiedAt === "number" && modifiedAt > 0
+          ? modifiedAt
+          : commitAt,
+    };
   }
 }
 
@@ -519,6 +690,10 @@ export interface SyncOutcome {
   message: string;
   /** True when the local vault was replaced (caller should lock/reload). */
   replacedLocal: boolean;
+  /** Set when a conflict was auto-resolved by most-recent-wins. The
+   *  caller must NOT show a notice/toast for this (Junan: silent);
+   *  it is reflected only in sync status / last-sync settings. */
+  resolution?: SyncResolution;
 }
 
 function validateRemoteVaultText(text: string): void {
@@ -531,49 +706,113 @@ function validateRemoteVaultText(text: string): void {
   }
 }
 
+interface ResolutionContext {
+  winner: "local" | "remote";
+  localModifiedAt: number;
+  remoteModifiedAt: number;
+}
+
 async function pushLocal(
   deps: SyncDeps,
   localText: string,
   remoteSha: string | null,
+  resolution?: ResolutionContext,
 ): Promise<SyncOutcome> {
   parseVaultFile(localText); // never push a corrupt local vault over a good remote
   const bytes = new TextEncoder().encode(localText).length;
+  // Never auto-confirm a very large push: auto-sync's confirm returns
+  // false, so this defers to an explicit manual sync.
   if (bytes >= SYNC_WARN_BYTES && !(await deps.confirmLargePush(bytes))) {
-    return { action: "cancelled", message: "Push cancelled.", replacedLocal: false };
+    return {
+      action: "cancelled",
+      message:
+        "Vault is very large (50 MB+). Open Settings and run Sync now to confirm the push.",
+      replacedLocal: false,
+    };
   }
-  const newSha = await deps.client.putRemoteFile(localText, remoteSha);
+  const state = loadSyncState(deps.settings);
+  const localModifiedAt =
+    resolution?.localModifiedAt ?? reliableLocalModifiedAt(state);
+  const uploaded = await deps.client.putRemoteFile(
+    localText,
+    remoteSha,
+    localModifiedAt,
+  );
+  const resolved: SyncResolution | undefined = resolution
+    ? {
+        at: Date.now(),
+        winner: "local",
+        localModifiedAt: resolution.localModifiedAt,
+        remoteModifiedAt: resolution.remoteModifiedAt,
+        // The overwritten remote version remains in repo commit history.
+        backup: "GitHub repo commit history",
+      }
+    : undefined;
   saveSyncState({
     target: targetOf(deps.settings),
-    remoteSha: newSha,
+    remoteSha: uploaded.sha,
     localHash: await sha256Hex(localText),
     lastSyncAt: Date.now(),
-    lastAction: "pushed",
+    lastAction: resolved
+      ? "conflict auto-resolved: this device was newer, pushed"
+      : "pushed",
+    localModifiedAt,
+    remoteModifiedAt: uploaded.modifiedAt,
+    lastResolution: resolved ?? state?.lastResolution ?? null,
   });
   return {
     action: "pushed",
-    message: "Encrypted vault pushed to GitHub.",
+    message: resolved
+      ? "Conflict auto-resolved: this device's vault was newer and was pushed. The GitHub version is kept in the repo's commit history."
+      : "Encrypted vault pushed to GitHub.",
     replacedLocal: false,
+    resolution: resolved,
   };
 }
 
 async function pullRemote(
   deps: SyncDeps,
   remote: RemoteFile,
+  resolution?: ResolutionContext,
 ): Promise<SyncOutcome> {
   if (remote.text === null) throw new GitHubSyncError("Remote vault was not downloaded.");
   validateRemoteVaultText(remote.text);
+  // replaceLocalVaultText keeps the previous (losing) local vault as a
+  // local backup copy before replacing — see backend.replaceVaultText.
   await deps.replaceLocalVaultText(remote.text);
+  const state = loadSyncState(deps.settings);
+  const remoteModifiedAt =
+    resolution?.remoteModifiedAt ??
+    (await deps.client.getRemoteModifiedAt().catch(() => null));
+  const resolved: SyncResolution | undefined = resolution
+    ? {
+        at: Date.now(),
+        winner: "remote",
+        localModifiedAt: resolution.localModifiedAt,
+        remoteModifiedAt: resolution.remoteModifiedAt,
+        backup:
+          "previous local vault backup on this device (Settings → GitHub sync → Restore previous local vault backup)",
+      }
+    : undefined;
   saveSyncState({
     target: targetOf(deps.settings),
     remoteSha: remote.sha,
     localHash: await sha256Hex(remote.text),
     lastSyncAt: Date.now(),
-    lastAction: "pulled",
+    lastAction: resolved
+      ? "conflict auto-resolved: GitHub was newer, pulled"
+      : "pulled",
+    localModifiedAt: remoteModifiedAt,
+    remoteModifiedAt,
+    lastResolution: resolved ?? state?.lastResolution ?? null,
   });
   return {
     action: "pulled",
-    message: "Encrypted vault pulled from GitHub. Unlock with your master password.",
+    message: resolved
+      ? "Conflict auto-resolved: the GitHub vault was newer and was pulled. This device's previous vault is kept as a local backup (Settings → GitHub sync → Restore previous local vault backup). Unlock with your master password."
+      : "Encrypted vault pulled from GitHub. Unlock with your master password.",
     replacedLocal: true,
+    resolution: resolved,
   };
 }
 
@@ -622,6 +861,9 @@ export async function syncNow(deps: SyncDeps): Promise<SyncOutcome> {
           localHash,
           lastSyncAt: Date.now(),
           lastAction: "up-to-date",
+          localModifiedAt: state?.localModifiedAt ?? null,
+          remoteModifiedAt: state?.remoteModifiedAt ?? null,
+          lastResolution: state?.lastResolution ?? null,
         });
       }
       return { action: "up-to-date", message: "Already in sync.", replacedLocal: false };
@@ -649,6 +891,45 @@ export async function syncNow(deps: SyncDeps): Promise<SyncOutcome> {
     case "conflict": {
       if (remote!.text === null) remote = await deps.client.getRemoteFile(true);
       validateRemoteVaultText(remote!.text!);
+      // Most-recent-wins (default): resolve silently when both
+      // timestamps are trustworthy and clearly apart. The losing
+      // version is kept — remote in repo commit history, local as the
+      // previous-vault backup replaceLocalVaultText makes. Near-equal
+      // or missing timestamps, and "ask" mode, fall through to the
+      // conflict modal below. Locked/editing deferral still applies.
+      if (deps.settings.conflictMode !== "ask") {
+        const localModifiedAt = reliableLocalModifiedAt(state);
+        const remoteModifiedAt = await deps.client.getRemoteModifiedAt();
+        const winner = resolveConflictByRecency(
+          localModifiedAt,
+          remoteModifiedAt,
+        );
+        if (winner !== null) {
+          const context: ResolutionContext = {
+            winner,
+            localModifiedAt: localModifiedAt!,
+            remoteModifiedAt: remoteModifiedAt!,
+          };
+          if (winner === "local") {
+            if (deps.auto && !deps.auto.allowPush)
+              return {
+                action: "deferred",
+                message:
+                  "This device's vault is newer. It will auto-sync after you unlock.",
+                replacedLocal: false,
+              };
+            return pushLocal(deps, localText!, remote!.sha, context);
+          }
+          if (deps.auto && !deps.auto.allowPull)
+            return {
+              action: "deferred",
+              message:
+                "A newer vault is on GitHub. It will be pulled when you finish editing.",
+              replacedLocal: false,
+            };
+          return pullRemote(deps, remote!, context);
+        }
+      }
       const choice = await deps.onConflict();
       if (choice === "cancel")
         return { action: "cancelled", message: "Sync cancelled; nothing was overwritten.", replacedLocal: false };
@@ -691,6 +972,9 @@ export async function pullNow(deps: SyncDeps): Promise<SyncOutcome> {
         localHash: await sha256Hex(localText),
         lastSyncAt: Date.now(),
         lastAction: "up-to-date",
+        localModifiedAt: loadSyncState(deps.settings)?.localModifiedAt ?? null,
+        remoteModifiedAt: loadSyncState(deps.settings)?.remoteModifiedAt ?? null,
+        lastResolution: loadSyncState(deps.settings)?.lastResolution ?? null,
       });
       return { action: "up-to-date", message: "Already in sync.", replacedLocal: false };
     }

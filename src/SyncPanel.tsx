@@ -9,6 +9,7 @@ import {
   loadSyncState,
   pullNow,
   pushNow,
+  recordLocalVaultModified,
   saveSettings,
   syncNow,
   testConnection,
@@ -34,7 +35,7 @@ export default function SyncPanel({
   onVaultReplaced,
 }: {
   compact?: boolean;
-  onVaultReplaced: () => void;
+  onVaultReplaced: (silent?: boolean) => void;
 }) {
   const [settings, setSettings] = useState<SyncSettings>(() => loadSettings());
   const [tokenInput, setTokenInput] = useState("");
@@ -132,7 +133,9 @@ export default function SyncPanel({
   const doSync = () =>
     run(async () => {
       const outcome = await syncNow(buildDeps());
-      if (outcome.replacedLocal) onVaultReplaced();
+      // Most-recent-wins auto-resolution is silent: no notice, only
+      // the status/last-sync text here reflects it.
+      if (outcome.replacedLocal) onVaultReplaced(!!outcome.resolution);
       return outcome.message;
     });
 
@@ -163,6 +166,24 @@ export default function SyncPanel({
       return settings.rememberToken
         ? "Sync settings saved. Token remembered on this device."
         : "Sync settings saved. Token not stored — it stays in memory for this session only.";
+    });
+
+  const doRestorePrevious = () =>
+    run(async () => {
+      if (
+        !window.confirm(
+          "Restore the previous local vault backup kept before the last " +
+            "pull/import on this device?\n\nThe current vault becomes " +
+            "the new previous backup, so this is reversible. You will " +
+            "unlock the restored vault with its master password, and it " +
+            "will sync as the most recent version.",
+        )
+      )
+        return "Restore cancelled.";
+      await backend.restorePreviousVault();
+      recordLocalVaultModified();
+      onVaultReplaced();
+      return "Previous local vault backup restored. Unlock with its master password.";
     });
 
   const doDisconnect = () => {
@@ -207,7 +228,10 @@ export default function SyncPanel({
         master password and recovery key never leave this device; the token
         is sent only to api.github.com. With auto-sync on, changes upload a
         few seconds after you make them and newer GitHub versions are
-        pulled automatically — conflicts always ask, never overwrite.
+        pulled automatically. If both sides changed, the most recent
+        version wins automatically (the other version is kept as a
+        backup) unless you choose “Ask me” below; timestamps too close
+        to call always ask.
       </p>
       {error && <div className="error">{error}</div>}
       {status && <div className="notice">{status}</div>}
@@ -257,6 +281,31 @@ export default function SyncPanel({
         />
         Auto-sync {settings.autoSync ? "(on)" : "(off — manual only)"}
       </label>
+      <label>
+        When both sides changed (sync conflict)
+        <select
+          value={settings.conflictMode}
+          onChange={(e) =>
+            setSettings({
+              ...settings,
+              conflictMode: e.target.value === "ask" ? "ask" : "recent",
+            })
+          }
+        >
+          <option value="recent">
+            Most recent wins (automatic, no prompt)
+          </option>
+          <option value="ask">Ask me every time</option>
+        </select>
+      </label>
+      <p className="muted small">
+        Most-recent-wins compares when this device last changed the vault
+        with when the GitHub version was made. If they are within a
+        minute of each other, or a time is unknown, it asks instead of
+        guessing. The losing version is kept: GitHub's in the repo commit
+        history, this device's as the previous local vault backup below.
+        Save settings to apply a change here.
+      </p>
       {settings.autoSync && !settings.rememberToken && (
         <p className="muted small">
           Auto-sync cannot run after lock or restart unless the token is
@@ -299,10 +348,22 @@ export default function SyncPanel({
         <button disabled={busy} onClick={doDisconnect}>
           Clear token / disconnect
         </button>
+        {!compact && (
+          <button disabled={busy} onClick={doRestorePrevious}>
+            Restore previous local vault backup
+          </button>
+        )}
       </div>
       <p className="muted small">
         {lastSync
-          ? `Last sync: ${new Date(lastSync.lastSyncAt).toLocaleString()} (${lastSync.lastAction}).`
+          ? `Last sync: ${new Date(lastSync.lastSyncAt).toLocaleString()} (${lastSync.lastAction}).` +
+            (lastSync.lastResolution
+              ? ` Last auto-resolution ${new Date(lastSync.lastResolution.at).toLocaleString()}: ${
+                  lastSync.lastResolution.winner === "local"
+                    ? "this device"
+                    : "GitHub"
+                } was newer; losing version kept in ${lastSync.lastResolution.backup}.`
+              : "")
           : "No successful sync recorded on this device yet."}
       </p>
       <p className="muted small" aria-live="polite">
@@ -319,8 +380,11 @@ export default function SyncPanel({
             <h2>Sync conflict</h2>
             <p className="muted">
               Both this device and GitHub changed since the last sync (or
-              this device has no sync history for that repo). Nothing has
-              been overwritten. Choose what to do:
+              this device has no sync history for that repo), and the
+              most recent version could not be determined safely — the
+              change times are too close together or unknown, or conflict
+              mode is set to “Ask me”. Nothing has been overwritten.
+              Choose what to do:
             </p>
             <div className="conflict-actions">
               <button onClick={() => chooseConflict("keep-mine")}>

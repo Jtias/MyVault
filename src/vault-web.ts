@@ -638,3 +638,30 @@ export async function idbBackupCurrentVault(): Promise<void> {
     tx.onabort = () => reject(tx.error ?? new Error("storage aborted"));
   });
 }
+
+/** Swap current vault with the previous-vault backup (kept before the
+ *  last pull/import/replace). The current vault becomes the new
+ *  previous backup, so restoring is reversible. */
+export async function idbRestorePreviousVault(): Promise<void> {
+  const previous = await new Promise<string | null>((resolve, reject) => {
+    void openDb().then((db) => {
+      const req = db.transaction(STORE).objectStore(STORE).get(PREVIOUS_KEY);
+      req.onsuccess = () => resolve((req.result as string) ?? null);
+      req.onerror = () => reject(req.error);
+    }, reject);
+  });
+  if (!previous)
+    throw new Error("No previous local vault backup found on this device.");
+  parseVaultFile(previous); // never restore a corrupt backup over a good vault
+  const current = await idbGetVault();
+  await idbSetVault(previous);
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    if (current) tx.objectStore(STORE).put(current, PREVIOUS_KEY);
+    else tx.objectStore(STORE).delete(PREVIOUS_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error("storage aborted"));
+  });
+}

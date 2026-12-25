@@ -344,6 +344,39 @@ fn replace_vault_text(
     Ok(())
 }
 
+/// Swap the current vault with the previous-vault backup kept before
+/// the last pull/import/replace (e.g. the losing local version of a
+/// most-recent-wins sync resolution). The current vault becomes the
+/// new previous backup, so restoring is reversible. Locks the session.
+#[tauri::command]
+fn restore_previous_vault(
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let mut guard = state.session.lock().unwrap();
+    let dest = vault_path(&app)?;
+    let previous = dest.with_extension("previous.evault.json");
+    if !previous.exists() {
+        return Err("No previous local vault backup found on this device.".into());
+    }
+    let previous_bytes = fs::read(&previous).map_err(|e| e.to_string())?;
+    if previous_bytes.len() as u64 > MAX_IMPORT_BYTES {
+        return Err("previous vault backup is too large".into());
+    }
+    VaultFile::from_bytes(&previous_bytes).map_err(|e| e.to_string())?;
+    let current_bytes = if dest.exists() {
+        Some(fs::read(&dest).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    write_atomic(&dest, &previous_bytes)?;
+    if let Some(current) = current_bytes {
+        let _ = write_atomic(&previous, &current);
+    }
+    *guard = None;
+    Ok(())
+}
+
 /// Save downloaded encrypted vault text as a backup file at a
 /// user-chosen path, without replacing the local vault (conflict
 /// resolution "download remote as backup").
@@ -382,6 +415,7 @@ pub fn run() {
             import_backup,
             get_vault_text,
             replace_vault_text,
+            restore_previous_vault,
             save_vault_backup_text
         ])
         .run(tauri::generate_context!())

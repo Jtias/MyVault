@@ -102,4 +102,9 @@ export interface VaultBackend {
   /** Save encrypted vault text as a backup file (user-chosen path on
    *  desktop, browser download on web) without replacing the local vault. */
   saveVaultBackupText(text: string, suggestedName: string): Promise<void>;
+  /** Swap the current local vault with the previous-vault backup kept
+   *  before the last pull/import/replace, and lock. Reversible: the
+   *  vault being replaced becomes the new previous backup. Throws when
+   *  no previous backup exists. */
+  restorePreviousVault(): Promise<void>;
 }

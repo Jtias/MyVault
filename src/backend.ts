@@ -12,6 +12,7 @@ import {
   idbGetVault,
   idbSetVault,
   idbBackupCurrentVault,
+  idbRestorePreviousVault,
   b64encode,
   b64decode,
 } from "./vault-web";
@@ -141,6 +142,9 @@ class TauriBackend implements VaultBackend {
   }
   async replaceVaultText(text: string) {
     await this.invoke("replace_vault_text", { text });
+  }
+  async restorePreviousVault() {
+    await this.invoke("restore_previous_vault");
   }
   async saveVaultBackupText(text: string, suggestedName: string) {
     const { save } = await import("@tauri-apps/plugin-dialog");
@@ -304,6 +308,11 @@ class WebBackend implements VaultBackend {
     await idbBackupCurrentVault(); // keep pre-replace vault recoverable
     await this.lock();
     await idbSetVault(text);
+    broadcastVaultChanged();
+  }
+  async restorePreviousVault() {
+    await idbRestorePreviousVault();
+    await this.lock();
     broadcastVaultChanged();
   }
   async saveVaultBackupText(text: string, suggestedName: string) {

@@ -14,7 +14,11 @@ import {
   classifySyncError,
   base64ToText,
   decideSync,
+  loadSyncState,
   pullNow,
+  recordLocalVaultModified,
+  resolveConflictByRecency,
+  saveSyncState,
   pushNow,
   sha256Hex,
   syncNow,
@@ -81,6 +85,12 @@ interface MockRepo {
   file: { text: string; sha: string } | null;
   counter: number;
   failStatus: number | null;
+  /** Committer date of the latest commit touching the vault file. */
+  commitDate?: string | null;
+  /** Full commit message of that commit (may carry an edit timestamp). */
+  commitMessage?: string;
+  /** Previous remote texts, simulating repo commit history. */
+  history?: string[];
 }
 function mockFetch(repo: MockRepo): typeof fetch {
   return (async (url: string, init: RequestInit = {}) => {
@@ -93,6 +103,18 @@ function mockFetch(repo: MockRepo): typeof fetch {
     const u = new URL(url);
     if (u.pathname === "/repos/Jtias/MyVaultSync" && init.method === "GET") {
       return json(200, { private: repo.isPrivate, default_branch: "main" });
+    }
+    if (u.pathname === "/repos/Jtias/MyVaultSync/commits" && init.method === "GET") {
+      if (!repo.file || repo.commitDate === null) return json(200, []);
+      return json(200, [
+        {
+          commit: {
+            message: repo.commitMessage ?? "MyVault sync",
+            committer: { date: repo.commitDate ?? new Date().toISOString() },
+            author: { date: repo.commitDate ?? new Date().toISOString() },
+          },
+        },
+      ]);
     }
     if (u.pathname === "/repos/Jtias/MyVaultSync/contents/vault.evault.json") {
       if (init.method === "GET") {
@@ -109,16 +131,21 @@ function mockFetch(repo: MockRepo): typeof fetch {
         const body = JSON.parse(String(init.body)) as {
           content: string;
           sha?: string;
+          message?: string;
         };
         if (repo.file && body.sha !== repo.file.sha)
           return json(409, { message: "conflict" });
+        if (repo.file) (repo.history ??= []).push(repo.file.text);
         repo.counter++;
         repo.file = {
           text: base64ToText(body.content),
           sha: `sha-${repo.counter}`,
         };
+        repo.commitMessage = body.message ?? "MyVault sync";
+        repo.commitDate = new Date().toISOString();
         return json(repo.counter === 1 ? 201 : 200, {
           content: { sha: repo.file.sha },
+          commit: { committer: { date: repo.commitDate } },
         });
       }
     }
@@ -133,28 +160,51 @@ const settings: SyncSettings = {
   path: "vault.evault.json",
   rememberToken: false,
   autoSync: true,
+  // Existing conflict tests exercise ask mode; recent-wins tests opt in.
+  conflictMode: "ask",
 };
 
 function makeDeps(
   repo: MockRepo,
-  local: { text: string | null },
-  choices: { conflict?: ConflictChoice; confirm?: boolean } = {},
+  local: { text: string | null; backup?: string | null },
+  choices: {
+    conflict?: ConflictChoice;
+    confirm?: boolean;
+    conflictMode?: "recent" | "ask";
+    onConflictCalled?: () => void;
+    confirmCalled?: () => void;
+  } = {},
 ): SyncDeps & { downloaded: string[] } {
   const downloaded: string[] = [];
+  const depsSettings: SyncSettings = {
+    ...settings,
+    conflictMode: choices.conflictMode ?? settings.conflictMode,
+  };
   return {
-    client: new GitHubSyncClient(settings, "test-token", mockFetch(repo)),
-    settings,
+    client: new GitHubSyncClient(depsSettings, "test-token", mockFetch(repo)),
+    settings: depsSettings,
     getLocalVaultText: async () => local.text,
     replaceLocalVaultText: async (text) => {
+      // Simulate backend.replaceVaultText keeping the previous vault.
+      local.backup = local.text;
       local.text = text;
     },
     downloadRemoteBackup: async (text) => {
       downloaded.push(text);
     },
-    confirmPullOverwrite: async () => choices.confirm ?? true,
-    confirmForcePush: async () => choices.confirm ?? true,
+    confirmPullOverwrite: async () => {
+      choices.confirmCalled?.();
+      return choices.confirm ?? true;
+    },
+    confirmForcePush: async () => {
+      choices.confirmCalled?.();
+      return choices.confirm ?? true;
+    },
     confirmLargePush: async () => true,
-    onConflict: async () => choices.conflict ?? "cancel",
+    onConflict: async () => {
+      choices.onConflictCalled?.();
+      return choices.conflict ?? "cancel";
+    },
     downloaded,
   };
 }
@@ -411,6 +461,132 @@ async function main() {
     outcome = await syncNow(pullDeps);
     check("auto-pull proceeds when safe",
       outcome.action === "pulled" && localA.text === makeVault(13) && outcome.replacedLocal);
+  }
+
+
+  // ---- most-recent-wins conflict resolution -------------------------------
+  check("recency: local newer", resolveConflictByRecency(200_000, 100_000) === "local");
+  check("recency: remote newer", resolveConflictByRecency(100_000, 200_000) === "remote");
+  check("recency: within 60s asks", resolveConflictByRecency(130_000, 100_000) === null);
+  check("recency: exactly 60s asks", resolveConflictByRecency(160_000, 100_000) === null);
+  check("recency: missing local asks", resolveConflictByRecency(null, 100_000) === null);
+  check("recency: missing remote asks", resolveConflictByRecency(100_000, null) === null);
+  check("recency: invalid asks", resolveConflictByRecency(NaN, 100_000) === null);
+
+  // Establish a baseline, then change both sides with known timestamps.
+  async function conflictScenario(opts: {
+    localAt: number | null;
+    remoteAt: number | null;
+    remoteViaMessage?: boolean;
+    conflictMode?: "recent" | "ask";
+    tag: number;
+  }) {
+    store.clear();
+    const base = Date.now() - 10 * 60_000;
+    const repoR: MockRepo = { isPrivate: true, file: null, counter: 0, failStatus: null, history: [] };
+    const localR: { text: string | null; backup?: string | null } = { text: makeVault(opts.tag) };
+    await syncNow(makeDeps(repoR, localR));
+    const baseline = loadSyncState(settings)!;
+    saveSyncState({ ...baseline, lastSyncAt: base });
+    // Both sides change since baseline.
+    localR.text = makeVault(opts.tag + 1);
+    repoR.file = { text: makeVault(opts.tag + 2), sha: `sha-conflict-${opts.tag}` };
+    if (opts.localAt !== null) recordLocalVaultModified(base + opts.localAt);
+    if (opts.remoteAt === null) {
+      repoR.commitDate = null;
+      repoR.commitMessage = "MyVault sync";
+    } else if (opts.remoteViaMessage) {
+      // Edit time in commit message wins over an older committer date.
+      repoR.commitMessage = `MyVault sync ${new Date(base + opts.remoteAt).toISOString()}`;
+      repoR.commitDate = new Date(base + 60_000).toISOString();
+    } else {
+      repoR.commitMessage = "MyVault sync";
+      repoR.commitDate = new Date(base + opts.remoteAt).toISOString();
+    }
+    let conflictCalls = 0;
+    let confirmCalls = 0;
+    const deps = makeDeps(repoR, localR, {
+      conflict: "cancel",
+      conflictMode: opts.conflictMode ?? "recent",
+      onConflictCalled: () => conflictCalls++,
+      confirmCalled: () => confirmCalls++,
+    });
+    return { repoR, localR, deps, base, calls: () => ({ conflictCalls, confirmCalls }) };
+  }
+
+  {
+    // Local edited 5m after baseline, remote 2m after: local wins silently.
+    const sc = await conflictScenario({ localAt: 5 * 60_000, remoteAt: 2 * 60_000, tag: 20 });
+    outcome = await syncNow(sc.deps);
+    check("recent-wins: local newer pushes",
+      outcome.action === "pushed" && sc.repoR.file?.text === makeVault(21));
+    check("recent-wins: local win asks nothing",
+      sc.calls().conflictCalls === 0 && sc.calls().confirmCalls === 0);
+    check("recent-wins: losing remote kept in history",
+      sc.repoR.history?.includes(makeVault(22)) === true);
+    check("recent-wins: resolution recorded in state",
+      loadSyncState(settings)?.lastResolution?.winner === "local" &&
+      outcome.resolution?.winner === "local");
+    check("recent-wins: push commit carries edit time",
+      sc.repoR.commitMessage === `MyVault sync ${new Date(sc.base + 5 * 60_000).toISOString()}`);
+  }
+  {
+    // Remote edited later (via commit-message time): remote wins, local
+    // losing version kept as previous-vault backup, no prompts.
+    const sc = await conflictScenario({ localAt: 2 * 60_000, remoteAt: 5 * 60_000, remoteViaMessage: true, tag: 30 });
+    outcome = await syncNow(sc.deps);
+    check("recent-wins: remote newer pulls",
+      outcome.action === "pulled" && sc.localR.text === makeVault(32) && outcome.replacedLocal);
+    check("recent-wins: remote win asks nothing",
+      sc.calls().conflictCalls === 0 && sc.calls().confirmCalls === 0);
+    check("recent-wins: losing local kept as backup",
+      sc.localR.backup === makeVault(31));
+    check("recent-wins: remote resolution recorded",
+      loadSyncState(settings)?.lastResolution?.winner === "remote" &&
+      outcome.resolution?.winner === "remote");
+  }
+  {
+    // 30s apart: too close to call, falls back to asking.
+    const sc = await conflictScenario({ localAt: 150_000, remoteAt: 120_000, tag: 40 });
+    outcome = await syncNow(sc.deps);
+    check("recent-wins: near-equal falls back to ask",
+      outcome.action === "cancelled" && sc.calls().conflictCalls === 1 &&
+      sc.localR.text === makeVault(41) && sc.repoR.file?.text === makeVault(42));
+  }
+  {
+    // No local timestamp recorded: falls back to asking.
+    const sc = await conflictScenario({ localAt: null, remoteAt: 2 * 60_000, tag: 50 });
+    outcome = await syncNow(sc.deps);
+    check("recent-wins: missing local time falls back to ask",
+      outcome.action === "cancelled" && sc.calls().conflictCalls === 1);
+  }
+  {
+    // No remote commit time: falls back to asking.
+    const sc = await conflictScenario({ localAt: 5 * 60_000, remoteAt: null, tag: 60 });
+    outcome = await syncNow(sc.deps);
+    check("recent-wins: missing remote time falls back to ask",
+      outcome.action === "cancelled" && sc.calls().conflictCalls === 1);
+  }
+  {
+    // Ask mode: even a clearly newer local version prompts.
+    const sc = await conflictScenario({ localAt: 5 * 60_000, remoteAt: 2 * 60_000, conflictMode: "ask", tag: 70 });
+    outcome = await syncNow(sc.deps);
+    check("ask mode unchanged: modal shown",
+      outcome.action === "cancelled" && sc.calls().conflictCalls === 1 &&
+      sc.repoR.file?.text === makeVault(72));
+  }
+  {
+    // Auto restrictions still defer resolution until safe.
+    const sc = await conflictScenario({ localAt: 2 * 60_000, remoteAt: 5 * 60_000, tag: 80 });
+    sc.deps.auto = { allowPush: true, allowPull: false };
+    outcome = await syncNow(sc.deps);
+    check("recent-wins: remote win deferred while editing",
+      outcome.action === "deferred" && sc.localR.text === makeVault(81));
+    const sc2 = await conflictScenario({ localAt: 5 * 60_000, remoteAt: 2 * 60_000, tag: 90 });
+    sc2.deps.auto = { allowPush: false, allowPull: true };
+    outcome = await syncNow(sc2.deps);
+    check("recent-wins: local win deferred while locked",
+      outcome.action === "deferred" && sc2.repoR.file?.text === makeVault(92));
   }
 
   // hash sanity

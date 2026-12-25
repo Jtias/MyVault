@@ -63,7 +63,7 @@ body {
 }
 label { display: flex; flex-direction: column; gap: 0.35rem; font-size: 0.9rem; }
 label.inline, label.check { flex-direction: row; align-items: center; gap: 0.5rem; }
-input, textarea {
+input, textarea, select {
   background: var(--panel-2);
   border: 1px solid var(--border);
   border-radius: 8px;
