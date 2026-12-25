@@ -1,0 +1,430 @@
+import { useEffect, useReducer, useRef, useState } from "react";
+import { EditorContent, useEditor, type Editor } from "@tiptap/react";
+import StarterKit from "@tiptap/starter-kit";
+import TextAlign from "@tiptap/extension-text-align";
+import { TextStyle, Color, FontSize } from "@tiptap/extension-text-style";
+import Highlight from "@tiptap/extension-highlight";
+import TaskList from "@tiptap/extension-task-list";
+import TaskItem from "@tiptap/extension-task-item";
+import { Table } from "@tiptap/extension-table";
+import TableRow from "@tiptap/extension-table-row";
+import TableHeader from "@tiptap/extension-table-header";
+import TableCell from "@tiptap/extension-table-cell";
+import { VaultImage } from "./vaultImage";
+
+export interface RichEditorProps {
+  /** TipTap/ProseMirror JSON doc, or null for legacy plain-text items. */
+  initialDoc: object | null;
+  /** Legacy plain text; converted to paragraphs when initialDoc is null. */
+  legacyText: string;
+  onChange: (doc: object, plainText: string) => void;
+  /** Upload an image into the vault; resolves to the new file item id. */
+  onUploadInlineImage: (file: File) => Promise<string>;
+  /** Resolve a vault file id to an object URL (revoked by the node view). */
+  resolveImageUrl: (fileId: string) => Promise<string>;
+  /** Non-image files dropped onto the editor become attachments. */
+  onAttachFiles: (files: File[]) => void;
+  editable?: boolean;
+  placeholder?: string;
+}
+
+const ALLOWED_LINK = /^(https?:\/\/|mailto:)/i;
+const FONT_SIZES = ["", "12px", "14px", "16px", "18px", "20px", "24px", "32px"];
+
+/** Convert legacy plain text to a TipTap doc (blank line = new paragraph). */
+export function textToDoc(text: string): object {
+  const paragraphs = (text ?? "").split(/\n{2,}/);
+  return {
+    type: "doc",
+    content: paragraphs.map((para) => {
+      const lines = para.split("\n");
+      const content: object[] = [];
+      lines.forEach((line, i) => {
+        if (i > 0) content.push({ type: "hardBreak" });
+        if (line) content.push({ type: "text", text: line });
+      });
+      return content.length
+        ? { type: "paragraph", content }
+        : { type: "paragraph" };
+    }),
+  };
+}
+
+export default function RichEditor(props: RichEditorProps) {
+  const {
+    initialDoc,
+    legacyText,
+    editable = true,
+    placeholder = "Write here… (paste or drop images to embed them)",
+  } = props;
+
+  // Latest callbacks, so editorProps closures created once stay current.
+  const cb = useRef(props);
+  cb.current = props;
+
+  const [error, setError] = useState("");
+  const [uploading, setUploading] = useState(0);
+  // Default picker colour follows the theme so applied text stays readable.
+  const [textColor, setTextColor] = useState(() =>
+    document.documentElement.dataset.theme === "light"
+      ? "#171b24"
+      : "#e8ebf1",
+  );
+  const [highlightColor, setHighlightColor] = useState("#facc15");
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [, forceRender] = useReducer((x: number) => x + 1, 0);
+
+  const insertImages = async (
+    editor: Editor,
+    files: File[],
+    atPos?: number,
+  ) => {
+    setError("");
+    for (const file of files) {
+      setUploading((n) => n + 1);
+      try {
+        const fileId = await cb.current.onUploadInlineImage(file);
+        const node = {
+          type: "vaultImage",
+          attrs: { fileId, width: null, align: "center", caption: "" },
+        };
+        if (atPos != null) {
+          editor.chain().focus().insertContentAt(atPos, node).run();
+          atPos += 1;
+        } else {
+          editor.chain().focus().insertContent(node).run();
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setUploading((n) => Math.max(0, n - 1));
+      }
+    }
+  };
+  const insertImagesRef = useRef(insertImages);
+  insertImagesRef.current = insertImages;
+
+  const editor = useEditor(
+    {
+      extensions: [
+        // StarterKit v3 already bundles bold/italic/strike/code, headings,
+        // lists, blockquote, code block, horizontal rule, hard break,
+        // undo/redo, Link and Underline — do not add those again.
+        StarterKit.configure({
+          heading: { levels: [1, 2, 3] },
+          link: {
+            openOnClick: false,
+            autolink: true,
+            protocols: ["http", "https", "mailto"],
+            // Only http/https/mailto links may ever enter the document,
+            // including via pasted HTML.
+            isAllowedUri: (url, { defaultValidate }) =>
+              ALLOWED_LINK.test(url) && defaultValidate(url),
+            HTMLAttributes: { rel: "noopener noreferrer nofollow" },
+          },
+        }),
+        TextAlign.configure({ types: ["heading", "paragraph"] }),
+        TextStyle,
+        Color,
+        FontSize,
+        Highlight.configure({ multicolor: true }),
+        TaskList,
+        TaskItem.configure({ nested: true }),
+        Table.configure({ resizable: true }),
+        TableRow,
+        TableHeader,
+        TableCell,
+        VaultImage.configure({
+          resolveImageUrl: (fileId) => cb.current.resolveImageUrl(fileId),
+        }),
+      ],
+      content: initialDoc ?? textToDoc(legacyText),
+      editable,
+      editorProps: {
+        attributes: { class: "rich-editor-content", "data-placeholder": placeholder },
+        handlePaste: (_view, event) => {
+          const files = Array.from(event.clipboardData?.files ?? []).filter(
+            (f) => f.type.startsWith("image/"),
+          );
+          if (files.length && editorRef.current) {
+            event.preventDefault();
+            void insertImagesRef.current(editorRef.current, files);
+            return true;
+          }
+          // HTML paste: TipTap parses it through the schema, so scripts,
+          // styles, event handlers and unknown nodes/marks are stripped,
+          // and link hrefs are checked by isAllowedUri above. External
+          // <img> tags have no matching node and are dropped.
+          return false;
+        },
+        handleDrop: (view, event) => {
+          const files = Array.from(event.dataTransfer?.files ?? []);
+          if (!files.length || !editorRef.current) return false;
+          event.preventDefault();
+          const images = files.filter((f) => f.type.startsWith("image/"));
+          const others = files.filter((f) => !f.type.startsWith("image/"));
+          if (images.length) {
+            const pos = view.posAtCoords({
+              left: event.clientX,
+              top: event.clientY,
+            })?.pos;
+            void insertImagesRef.current(editorRef.current, images, pos);
+          }
+          if (others.length) cb.current.onAttachFiles(others);
+          return true;
+        },
+      },
+      onUpdate: ({ editor: ed }) => {
+        cb.current.onChange(ed.getJSON(), ed.getText());
+      },
+    },
+    // Content is initial-only; the parent remounts (key) per item.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const editorRef = useRef<Editor | null>(null);
+  editorRef.current = editor;
+
+  useEffect(() => {
+    editor?.setEditable(editable);
+  }, [editor, editable]);
+
+  // Re-render the toolbar on selection/transaction changes.
+  useEffect(() => {
+    if (!editor) return;
+    editor.on("transaction", forceRender);
+    return () => {
+      editor.off("transaction", forceRender);
+    };
+  }, [editor]);
+
+  if (!editor) return <div className="rich-editor muted">Loading editor…</div>;
+
+  const chain = () => editor.chain().focus();
+  const headingLevel = editor.isActive("heading", { level: 1 })
+    ? "1"
+    : editor.isActive("heading", { level: 2 })
+      ? "2"
+      : editor.isActive("heading", { level: 3 })
+        ? "3"
+        : "0";
+  const fontSize =
+    (editor.getAttributes("textStyle").fontSize as string | undefined) ?? "";
+  const inTable = editor.isActive("table");
+
+  const btn = (
+    label: string,
+    title: string,
+    active: boolean,
+    run: () => void,
+    disabled = false,
+  ) => (
+    <button
+      type="button"
+      className={active ? "tool active" : "tool"}
+      title={title}
+      disabled={disabled || !editable}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={run}
+    >
+      {label}
+    </button>
+  );
+
+  const setLink = () => {
+    const prev = editor.getAttributes("link").href as string | undefined;
+    const url = window.prompt(
+      "Link URL (http://, https:// or mailto:). Leave empty to remove the link.",
+      prev ?? "https://",
+    );
+    if (url === null) return;
+    if (url.trim() === "") {
+      chain().extendMarkRange("link").unsetLink().run();
+      return;
+    }
+    if (!ALLOWED_LINK.test(url.trim())) {
+      setError("Only http://, https:// and mailto: links are allowed.");
+      return;
+    }
+    setError("");
+    chain().extendMarkRange("link").setLink({ href: url.trim() }).run();
+  };
+
+  return (
+    <div className="rich-editor">
+      {editable && (
+        <div className="rich-toolbar">
+          <select
+            className="tool-select"
+            title="Paragraph style"
+            value={headingLevel}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v === "0") chain().setParagraph().run();
+              else
+                chain()
+                  .toggleHeading({ level: Number(v) as 1 | 2 | 3 })
+                  .run();
+            }}
+          >
+            <option value="0">Normal</option>
+            <option value="1">Heading 1</option>
+            <option value="2">Heading 2</option>
+            <option value="3">Heading 3</option>
+          </select>
+          <select
+            className="tool-select"
+            title="Font size"
+            value={FONT_SIZES.includes(fontSize) ? fontSize : ""}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v) chain().setFontSize(v).run();
+              else chain().unsetFontSize().run();
+            }}
+          >
+            {FONT_SIZES.map((s) => (
+              <option key={s || "default"} value={s}>
+                {s ? s.replace("px", "") : "Size"}
+              </option>
+            ))}
+          </select>
+          <span className="tool-sep" />
+          {btn("B", "Bold (Ctrl+B)", editor.isActive("bold"), () =>
+            chain().toggleBold().run(),
+          )}
+          {btn("I", "Italic (Ctrl+I)", editor.isActive("italic"), () =>
+            chain().toggleItalic().run(),
+          )}
+          {btn("U", "Underline (Ctrl+U)", editor.isActive("underline"), () =>
+            chain().toggleUnderline().run(),
+          )}
+          {btn("S", "Strikethrough", editor.isActive("strike"), () =>
+            chain().toggleStrike().run(),
+          )}
+          <label className="tool-color" title="Text colour">
+            A
+            <input
+              type="color"
+              value={textColor}
+              onChange={(e) => {
+                setTextColor(e.target.value);
+                chain().setColor(e.target.value).run();
+              }}
+            />
+          </label>
+          {btn("A✕", "Clear text colour", false, () =>
+            chain().unsetColor().run(),
+          )}
+          <label className="tool-color highlight" title="Highlight colour">
+            H
+            <input
+              type="color"
+              value={highlightColor}
+              onChange={(e) => {
+                setHighlightColor(e.target.value);
+                chain().setHighlight({ color: e.target.value }).run();
+              }}
+            />
+          </label>
+          {btn("H✕", "Clear highlight", editor.isActive("highlight"), () =>
+            chain().unsetHighlight().run(),
+          )}
+          <span className="tool-sep" />
+          {btn("⬅", "Align left", editor.isActive({ textAlign: "left" }), () =>
+            chain().setTextAlign("left").run(),
+          )}
+          {btn(
+            "⬌",
+            "Align centre",
+            editor.isActive({ textAlign: "center" }),
+            () => chain().setTextAlign("center").run(),
+          )}
+          {btn("➡", "Align right", editor.isActive({ textAlign: "right" }), () =>
+            chain().setTextAlign("right").run(),
+          )}
+          {btn(
+            "☰",
+            "Justify",
+            editor.isActive({ textAlign: "justify" }),
+            () => chain().setTextAlign("justify").run(),
+          )}
+          <span className="tool-sep" />
+          {btn("•≡", "Bullet list", editor.isActive("bulletList"), () =>
+            chain().toggleBulletList().run(),
+          )}
+          {btn("1≡", "Numbered list", editor.isActive("orderedList"), () =>
+            chain().toggleOrderedList().run(),
+          )}
+          {btn("☑", "Task list", editor.isActive("taskList"), () =>
+            chain().toggleTaskList().run(),
+          )}
+          {btn("❝", "Blockquote", editor.isActive("blockquote"), () =>
+            chain().toggleBlockquote().run(),
+          )}
+          {btn("</>", "Code block", editor.isActive("codeBlock"), () =>
+            chain().toggleCodeBlock().run(),
+          )}
+          {btn("🔗", "Insert / edit link", editor.isActive("link"), setLink)}
+          {btn("―", "Horizontal rule", false, () =>
+            chain().setHorizontalRule().run(),
+          )}
+          <span className="tool-sep" />
+          {btn("▦", "Insert table (3×3)", inTable, () =>
+            chain()
+              .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
+              .run(),
+          )}
+          {inTable && (
+            <>
+              {btn("+↑", "Add row above", false, () =>
+                chain().addRowBefore().run(),
+              )}
+              {btn("+↓", "Add row below", false, () =>
+                chain().addRowAfter().run(),
+              )}
+              {btn("−row", "Delete row", false, () =>
+                chain().deleteRow().run(),
+              )}
+              {btn("+←", "Add column left", false, () =>
+                chain().addColumnBefore().run(),
+              )}
+              {btn("+→", "Add column right", false, () =>
+                chain().addColumnAfter().run(),
+              )}
+              {btn("−col", "Delete column", false, () =>
+                chain().deleteColumn().run(),
+              )}
+              {btn("✕▦", "Delete table", false, () =>
+                chain().deleteTable().run(),
+              )}
+            </>
+          )}
+          <span className="tool-sep" />
+          {btn("🖼", "Insert image", false, () =>
+            fileInputRef.current?.click(),
+          )}
+          {btn("↩", "Undo (Ctrl+Z)", false, () => chain().undo().run(), !editor.can().undo())}
+          {btn("↪", "Redo (Ctrl+Y)", false, () => chain().redo().run(), !editor.can().redo())}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            hidden
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? []);
+              e.target.value = "";
+              if (files.length) void insertImages(editor, files);
+            }}
+          />
+        </div>
+      )}
+      <EditorContent editor={editor} />
+      {uploading > 0 && (
+        <div className="muted small">Encrypting &amp; embedding image…</div>
+      )}
+      {error && <div className="error small">{error}</div>}
+    </div>
+  );
+}

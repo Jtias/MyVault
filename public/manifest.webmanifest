@@ -1,0 +1,24 @@
+{
+  "background_color": "#10131a",
+  "description": "Locally encrypted vault for notes and secrets. Nothing is sent to a server.",
+  "display": "standalone",
+  "icons": [
+    {
+      "purpose": "any",
+      "sizes": "192x192",
+      "src": "icons/icon-192.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "any",
+      "sizes": "512x512",
+      "src": "icons/icon-512.png",
+      "type": "image/png"
+    }
+  ],
+  "name": "MyVault",
+  "scope": ".",
+  "short_name": "MyVault",
+  "start_url": ".",
+  "theme_color": "#10131a"
+}

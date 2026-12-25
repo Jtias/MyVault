@@ -1,0 +1,1333 @@
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { backend } from "./backend";
+import type { FileItem, Item, NoteItem, SecretItem } from "./types";
+import RichEditor from "./editor/RichEditor";
+import myVaultLogo from "./assets/myvault-logo.png";
+import {
+  PREVIEW_CAPS,
+  previewKind,
+  previewTooLarge,
+} from "./preview/previewKind";
+
+// Lazy: mammoth/read-excel-file/marked/DOMPurify stay out of the main
+// bundle until a document preview is opened.
+const DocumentPreview = lazy(() => import("./preview/DocumentPreview"));
+
+const AUTO_LOCK_MS = 5 * 60 * 1000;
+const CLIPBOARD_CLEAR_MS = 30 * 1000;
+const AUTOSAVE_MS = 800;
+const MAX_FILE_BYTES = 100 * 1024 * 1024;
+
+type Theme = "dark" | "light";
+const THEME_KEY = "myvault-theme";
+
+// Default is dark. A saved choice wins and persists across restart/lock
+// (localStorage in both the web build and the Tauri webview). The early
+// public/theme-init.js script applies it before first paint; this mirrors
+// that state into React. Only the theme preference is stored — no vault data.
+function initialTheme(): Theme {
+  if (typeof document !== "undefined" &&
+      document.documentElement.dataset.theme === "light") {
+    return "light";
+  }
+  try {
+    return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+function applyTheme(theme: Theme) {
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
+  document
+    .querySelector('meta[name="theme-color"]')
+    ?.setAttribute("content", theme === "light" ? "#eef1f6" : "#10131a");
+  try {
+    localStorage.setItem(THEME_KEY, theme);
+  } catch {
+    /* storage unavailable: theme still applies for this session */
+  }
+}
+
+function ThemeToggle({
+  theme,
+  onToggle,
+}: {
+  theme: Theme;
+  onToggle: () => void;
+}) {
+  const next = theme === "dark" ? "light" : "dark";
+  return (
+    <button
+      className="theme-toggle"
+      onClick={onToggle}
+      aria-label={`Switch to ${next} mode`}
+      title={`Switch to ${next} mode`}
+    >
+      {theme === "dark" ? "☀️ Light" : "🌙 Dark"}
+    </button>
+  );
+}
+
+type Screen = "loading" | "setup" | "unlock" | "recovery-show" | "main";
+type Filter = "all" | "note" | "secret" | "file";
+type Draft = NoteItem | SecretItem;
+type SaveStatus = "" | "saving" | "saved" | "error";
+
+const now = () => Math.floor(Date.now() / 1000);
+const parseTags = (s: string) =>
+  s.split(",").map((t) => t.trim()).filter(Boolean);
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB"];
+  let v = bytes / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
+function mimeIcon(mime: string, name = ""): string {
+  const kind = previewKind(name, mime);
+  if (kind === "image") return "🖼️";
+  if (kind === "pdf") return "📕";
+  if (kind === "docx") return "📘";
+  if (kind === "xlsx" || kind === "csv") return "📗";
+  if (kind === "markdown" || kind === "text") return "📄";
+  if (mime.startsWith("audio/")) return "🎵";
+  if (mime.startsWith("video/")) return "🎬";
+  if (/(zip|tar|gzip|7z|rar)/.test(mime)) return "🗜️";
+  return "📎";
+}
+
+const isFile = (i: Item): i is FileItem => i.kind === "file";
+
+/**
+ * Optional compression for large inline images: downscale to max 2048px and
+ * re-encode as WebP. The user chooses compress vs keep-original; any failure
+ * falls back to the original file.
+ */
+async function maybeCompressInlineImage(file: File): Promise<File> {
+  const compressible =
+    file.type.startsWith("image/") &&
+    file.type !== "image/gif" &&
+    file.type !== "image/svg+xml" &&
+    file.size > 1.5 * 1024 * 1024;
+  if (!compressible) return file;
+  const compress = window.confirm(
+    `This image is ${formatSize(file.size)}. Compress it before encrypting ` +
+      `(max 2048px, WebP) to keep the vault smaller?\n\n` +
+      `OK = compress, Cancel = keep original.`,
+  );
+  if (!compress) return file;
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/webp", 0.85),
+    );
+    if (!blob || blob.size >= file.size) return file;
+    const name = (file.name || "image").replace(/\.[^.]+$/, "") + ".webp";
+    return new File([blob], name, { type: "image/webp" });
+  } catch {
+    return file;
+  }
+}
+
+function blankNote(): NoteItem {
+  return {
+    kind: "note", id: crypto.randomUUID(), title: "", body: "",
+    doc: null, body_text: "", tags: [], attachment_ids: [],
+    created_at: now(), updated_at: now(),
+  };
+}
+function blankSecret(): SecretItem {
+  return {
+    kind: "secret", id: crypto.randomUUID(), title: "", username: "",
+    password: "", website: "", notes: "", notes_doc: null, notes_text: "",
+    tags: [], attachment_ids: [], created_at: now(), updated_at: now(),
+  };
+}
+
+/** Fill in v2 fields that may be absent on legacy (v1) items. */
+function normalizeDraft(item: Draft): Draft {
+  if (item.kind === "note") {
+    return {
+      ...item,
+      body: item.body ?? "",
+      doc: item.doc ?? null,
+      body_text: item.body_text ?? item.body ?? "",
+      tags: item.tags ?? [],
+      attachment_ids: item.attachment_ids ?? [],
+    };
+  }
+  return {
+    ...item,
+    notes: item.notes ?? "",
+    notes_doc: item.notes_doc ?? null,
+    notes_text: item.notes_text ?? item.notes ?? "",
+    tags: item.tags ?? [],
+    attachment_ids: item.attachment_ids ?? [],
+  };
+}
+
+/** Snapshot for dirty-checking (updated_at changes on every save). */
+const snapshotOf = (d: Draft) =>
+  JSON.stringify({ ...d, updated_at: 0, attachment_ids: [] });
+
+function checkFileSize(file: File) {
+  if (file.size > MAX_FILE_BYTES)
+    throw new Error(
+      `"${file.name}" is ${formatSize(file.size)} — files are limited to 100 MB.`,
+    );
+}
+
+export default function App() {
+  const [theme, setTheme] = useState<Theme>(initialTheme);
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next: Theme = prev === "dark" ? "light" : "dark";
+      applyTheme(next);
+      return next;
+    });
+  }, []);
+  const themeToggle = <ThemeToggle theme={theme} onToggle={toggleTheme} />;
+  const [screen, setScreen] = useState<Screen>("loading");
+  const [items, setItems] = useState<Item[]>([]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [password, setPassword] = useState("");
+  const [password2, setPassword2] = useState("");
+  const [recoveryInput, setRecoveryInput] = useState("");
+  const [useRecovery, setUseRecovery] = useState(false);
+  const [recoveryToShow, setRecoveryToShow] = useState("");
+  const [savedRecovery, setSavedRecovery] = useState(false);
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<Filter>("all");
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [tagsText, setTagsText] = useState("");
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>("");
+  const [notice, setNotice] = useState("");
+  const [showSettings, setShowSettings] = useState(false);
+  const [curPw, setCurPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [genLen, setGenLen] = useState(20);
+  const [genSymbols, setGenSymbols] = useState(true);
+  const [preview, setPreview] = useState<FileItem | null>(null);
+  const lockTimer = useRef<number | undefined>(undefined);
+  const itemsRef = useRef<Item[]>([]);
+  itemsRef.current = items;
+  const draftRef = useRef<Draft | null>(null);
+  draftRef.current = draft;
+  const savedSnapshot = useRef<string>("");
+  const autosaveTimer = useRef<number | undefined>(undefined);
+  // Inline-image uploads in flight: autosave must wait, or backend GC could
+  // delete a just-uploaded image before the doc referencing it is saved.
+  const inlineUploads = useRef(0);
+
+  const flash = (msg: string) => {
+    setNotice(msg);
+    window.setTimeout(() => setNotice(""), 3500);
+  };
+
+  const doLock = useCallback(async () => {
+    await backend.lock();
+    setItems([]);
+    setDraft(null);
+    setPreview(null);
+    setPassword("");
+    setScreen("unlock");
+  }, []);
+
+  // Auto-lock after inactivity while unlocked.
+  useEffect(() => {
+    if (screen !== "main") return;
+    const reset = () => {
+      window.clearTimeout(lockTimer.current);
+      lockTimer.current = window.setTimeout(doLock, AUTO_LOCK_MS);
+    };
+    reset();
+    const events = ["mousemove", "keydown", "click", "touchstart"] as const;
+    events.forEach((e) => window.addEventListener(e, reset));
+    return () => {
+      window.clearTimeout(lockTimer.current);
+      events.forEach((e) => window.removeEventListener(e, reset));
+    };
+  }, [screen, doLock]);
+
+  useEffect(() => {
+    backend
+      .vaultExists()
+      .then((exists) => setScreen(exists ? "unlock" : "setup"))
+      .catch((e) => {
+        setError(String(e));
+        setScreen("setup");
+      });
+  }, []);
+
+  const run = async (fn: () => Promise<void>) => {
+    setError("");
+    setBusy(true);
+    try {
+      await fn();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const enterMain = async () => {
+    setItems(await backend.listItems());
+    setScreen("main");
+  };
+
+  const create = () =>
+    run(async () => {
+      if (password.length < 10)
+        throw new Error("Use a master password of at least 10 characters.");
+      if (password !== password2) throw new Error("Passwords do not match.");
+      const recovery = await backend.createVault(password);
+      setRecoveryToShow(recovery);
+      setPassword("");
+      setPassword2("");
+      setScreen("recovery-show");
+    });
+
+  const unlock = () =>
+    run(async () => {
+      if (useRecovery) await backend.unlockRecovery(recoveryInput);
+      else await backend.unlock(password);
+      setPassword("");
+      setRecoveryInput("");
+      await enterMain();
+    });
+
+  const copyWithTimeout = async (text: string, label: string) => {
+    await backend.copyText(text);
+    flash(`${label} copied. Clipboard clears in 30 seconds.`);
+    window.setTimeout(() => backend.clearClipboardIfMatches(text), CLIPBOARD_CLEAR_MS);
+  };
+
+  // ---- Draft lifecycle / autosave -------------------------------------------
+
+  const openDraft = (item: Draft) => {
+    const d = normalizeDraft(item);
+    savedSnapshot.current = snapshotOf(d);
+    setTagsText(d.tags.join(", "));
+    setSaveStatus("");
+    setDraft(d);
+  };
+
+  const persistDraft = useCallback(async (d: Draft): Promise<Draft> => {
+    setSaveStatus("saving");
+    try {
+      const attachment_ids = itemsRef.current
+        .filter(isFile)
+        .filter((f) => f.parent_id === d.id && !f.inline)
+        .map((f) => f.id);
+      const toSave: Draft = { ...d, attachment_ids, updated_at: now() };
+      const list = await backend.saveItem(toSave);
+      setItems(list);
+      itemsRef.current = list;
+      savedSnapshot.current = snapshotOf(d);
+      setSaveStatus("saved");
+      return toSave;
+    } catch (e) {
+      setSaveStatus("error");
+      throw e;
+    }
+  }, []);
+
+  // Autosave ~800ms after the last change, once a title exists (typing a
+  // title on a brand-new item creates it; untouched drafts are not saved).
+  useEffect(() => {
+    window.clearTimeout(autosaveTimer.current);
+    if (!draft || !draft.title.trim()) return;
+    if (snapshotOf(draft) === savedSnapshot.current) return;
+    const d = draft;
+    const attempt = () => {
+      if (inlineUploads.current > 0) {
+        autosaveTimer.current = window.setTimeout(attempt, AUTOSAVE_MS);
+        return;
+      }
+      persistDraft(d).catch((e) =>
+        setError(e instanceof Error ? e.message : String(e)),
+      );
+    };
+    autosaveTimer.current = window.setTimeout(attempt, AUTOSAVE_MS);
+    return () => window.clearTimeout(autosaveTimer.current);
+  }, [draft, persistDraft]);
+
+  /**
+   * Make sure the current draft exists in the vault (so files can be
+   * attached to it). A blank title becomes "Untitled" for this purpose.
+   */
+  const ensureDraftSaved = useCallback(async (): Promise<Draft> => {
+    let d = draftRef.current;
+    if (!d) throw new Error("Open a note or secret first.");
+    if (!d.title.trim()) {
+      d = { ...d, title: "Untitled" };
+      setDraft(d);
+      draftRef.current = d;
+    }
+    const exists = itemsRef.current.some((i) => i.id === d!.id);
+    if (!exists || snapshotOf(d) !== savedSnapshot.current) {
+      window.clearTimeout(autosaveTimer.current);
+      d = await persistDraft(d);
+    }
+    return d;
+  }, [persistDraft]);
+
+  const saveDraft = () =>
+    run(async () => {
+      if (!draft) return;
+      if (!draft.title.trim()) throw new Error("Title is required.");
+      window.clearTimeout(autosaveTimer.current);
+      await persistDraft(draft);
+      setDraft(null);
+      flash("Saved (encrypted).");
+    });
+
+  /** Back to the list, flushing any pending autosave first. */
+  const closeDraft = () =>
+    run(async () => {
+      if (!draft) return;
+      window.clearTimeout(autosaveTimer.current);
+      if (draft.title.trim() && snapshotOf(draft) !== savedSnapshot.current)
+        await persistDraft(draft);
+      setDraft(null);
+    });
+
+  const remove = (item: Item) =>
+    run(async () => {
+      const children = itemsRef.current
+        .filter(isFile)
+        .filter((f) => f.parent_id === item.id);
+      const label = isFile(item) ? item.name : item.title;
+      const extra =
+        children.length > 0
+          ? ` Its ${children.length} attachment(s)/embedded image(s) will also be deleted.`
+          : "";
+      if (!window.confirm(`Delete "${label}" permanently?${extra}`)) return;
+      const list = await backend.deleteItem(item.id);
+      setItems(list);
+      itemsRef.current = list;
+      if (draft?.id === item.id) setDraft(null);
+      if (preview?.id === item.id) setPreview(null);
+    });
+
+  // ---- Files ----------------------------------------------------------------
+
+  const uploadFiles = useCallback(
+    async (files: File[], parentId: string | null, inline: boolean) => {
+      let list = itemsRef.current;
+      for (const file of files) {
+        checkFileSize(file);
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        list = await backend.uploadFile(
+          {
+            name: file.name || "file",
+            mime: file.type || "application/octet-stream",
+            tags: [],
+            parent_id: parentId,
+            inline,
+          },
+          bytes,
+        );
+        setItems(list);
+        itemsRef.current = list;
+      }
+      return list;
+    },
+    [],
+  );
+
+  /** RichEditor: embed an image. Returns the new file item's id. */
+  const uploadInlineImage = useCallback(
+    async (file: File): Promise<string> => {
+      checkFileSize(file);
+      inlineUploads.current += 1;
+      try {
+        const prepared = await maybeCompressInlineImage(file);
+        const parent = await ensureDraftSaved();
+        const before = new Set(itemsRef.current.map((i) => i.id));
+        const list = await uploadFiles([prepared], parent.id, true);
+        const created = list
+          .filter(isFile)
+          .filter((f) => f.parent_id === parent.id && f.inline && !before.has(f.id))
+          .sort((a, b) => b.updated_at - a.updated_at)[0];
+        if (!created) throw new Error("Image upload did not return a file.");
+        return created.id;
+      } finally {
+        inlineUploads.current -= 1;
+      }
+    },
+    [ensureDraftSaved, uploadFiles],
+  );
+
+  const resolveImageUrl = useCallback(async (fileId: string) => {
+    const data = await backend.getFileData(fileId);
+    const item = itemsRef.current.filter(isFile).find((f) => f.id === fileId);
+    // Copy into a fresh ArrayBuffer-backed view for Blob typing.
+    const bytes = new Uint8Array(data);
+    return URL.createObjectURL(
+      new Blob([bytes.buffer], { type: item?.mime || "application/octet-stream" }),
+    );
+  }, []);
+
+  const attachToDraft = useCallback(
+    (files: File[]) => {
+      run(async () => {
+        const parent = await ensureDraftSaved();
+        await uploadFiles(files, parent.id, false);
+        flash(`${files.length} attachment(s) added (encrypted).`);
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ensureDraftSaved, uploadFiles],
+  );
+
+  const renameFile = (item: FileItem) =>
+    run(async () => {
+      const name = window.prompt("File name", item.name);
+      if (name === null || !name.trim() || name.trim() === item.name) return;
+      const list = await backend.saveItem({
+        ...item, name: name.trim(), updated_at: now(),
+      });
+      setItems(list);
+      itemsRef.current = list;
+    });
+
+  const replaceFileWith = (item: FileItem, file: File) =>
+    run(async () => {
+      checkFileSize(file);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const list = await backend.replaceFile(
+        item.id,
+        file.name || item.name,
+        file.type || item.mime,
+        bytes,
+      );
+      setItems(list);
+      itemsRef.current = list;
+      flash(`Replaced "${item.name}".`);
+    });
+
+  const saveFileTags = (item: FileItem, text: string) =>
+    run(async () => {
+      const tags = parseTags(text);
+      if (JSON.stringify(tags) === JSON.stringify(item.tags)) return;
+      const list = await backend.saveItem({ ...item, tags, updated_at: now() });
+      setItems(list);
+      itemsRef.current = list;
+    });
+
+  // ---- Listing / search ------------------------------------------------------
+
+  const matches = useCallback(
+    (i: Item, q: string) => {
+      if (!q) return true;
+      const hay =
+        i.kind === "note"
+          ? [i.title, i.tags.join(" "), i.body_text ?? "", i.body ?? ""]
+          : i.kind === "secret"
+            ? [
+                i.title, i.tags.join(" "), i.username, i.website,
+                i.notes_text ?? "", i.notes ?? "",
+              ]
+            : [i.name, i.tags.join(" "), i.mime];
+      return hay.join(" ").toLowerCase().includes(q);
+    },
+    [],
+  );
+
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return items
+      .filter((i) => {
+        if (filter === "all")
+          // All = notes, secrets and standalone files (attachments and
+          // embedded images live with their parent item).
+          return i.kind !== "file" || i.parent_id === null;
+        if (filter === "file") return i.kind === "file" && i.parent_id === null;
+        return i.kind === filter;
+      })
+      .filter((i) => matches(i, q))
+      .sort((a, b) => b.updated_at - a.updated_at);
+  }, [items, query, filter, matches]);
+
+  const attachedFiles = useMemo(() => {
+    if (filter !== "file") return [];
+    const q = query.trim().toLowerCase();
+    return items
+      .filter(isFile)
+      .filter((f) => f.parent_id !== null && matches(f, q))
+      .sort((a, b) => b.updated_at - a.updated_at);
+  }, [items, query, filter, matches]);
+
+  const draftAttachments = useMemo(
+    () =>
+      draft
+        ? items
+            .filter(isFile)
+            .filter((f) => f.parent_id === draft.id && !f.inline)
+            .sort((a, b) => a.created_at - b.created_at)
+        : [],
+    [items, draft],
+  );
+
+  // ---- Screens ---------------------------------------------------------------
+
+  if (screen === "loading") return <div className="center">Loading…</div>;
+
+  if (screen === "setup" || screen === "unlock") {
+    const isSetup = screen === "setup";
+    return (
+      <div className="center">
+        <div className="card auth">
+          <div className="auth-top">{themeToggle}</div>
+          <img className="auth-logo" src={myVaultLogo} alt="MyVault logo" />
+          <h1>MyVault</h1>
+          <p className="muted">
+            {isSetup
+              ? "Create your vault. Everything is encrypted on this device with your master password. There is no account and no server."
+              : "Enter your master password to unlock. Decryption happens only on this device."}
+          </p>
+          {error && <div className="error">{error}</div>}
+          {!useRecovery ? (
+            <>
+              <label>
+                Master password
+                <input
+                  type="password"
+                  value={password}
+                  autoFocus
+                  onChange={(e) => setPassword(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && (isSetup ? create() : unlock())}
+                />
+              </label>
+              {isSetup && (
+                <label>
+                  Confirm master password
+                  <input
+                    type="password"
+                    value={password2}
+                    onChange={(e) => setPassword2(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && create()}
+                  />
+                </label>
+              )}
+              <button className="primary" disabled={busy} onClick={isSetup ? create : unlock}>
+                {busy ? "Working…" : isSetup ? "Create vault" : "Unlock"}
+              </button>
+            </>
+          ) : (
+            <>
+              <label>
+                Recovery key
+                <input
+                  value={recoveryInput}
+                  autoFocus
+                  placeholder="XXXX-XXXX-XXXX-…"
+                  onChange={(e) => setRecoveryInput(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && unlock()}
+                />
+              </label>
+              <button className="primary" disabled={busy} onClick={unlock}>
+                {busy ? "Working…" : "Unlock with recovery key"}
+              </button>
+            </>
+          )}
+          {!isSetup && (
+            <button className="link" onClick={() => setUseRecovery(!useRecovery)}>
+              {useRecovery ? "Use master password instead" : "Forgot password? Use recovery key"}
+            </button>
+          )}
+          <button
+            className="link"
+            onClick={() =>
+              run(async () => {
+                await backend.importBackup();
+                setScreen((await backend.vaultExists()) ? "unlock" : "setup");
+                flash("Encrypted backup imported. Unlock to continue.");
+              })
+            }
+          >
+            Import encrypted backup…
+          </button>
+          {notice && <div className="notice">{notice}</div>}
+          <p className="muted small">
+            {backend.isDesktop
+              ? "Desktop app — vault stored locally in your app data folder."
+              : "Web/PWA — vault stored encrypted in this browser (IndexedDB). Export a backup regularly; clearing site data deletes it."}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (screen === "recovery-show") {
+    return (
+      <div className="center">
+        <div className="card auth">
+          <div className="auth-top">{themeToggle}</div>
+          <h1>Save your recovery key</h1>
+          <p className="muted">
+            This is shown <strong>once</strong>. If you forget your master
+            password, this key is the only way back in. Store it offline,
+            somewhere safe — anyone with it can open your vault.
+          </p>
+          <div className="recovery">{recoveryToShow}</div>
+          <button onClick={() => copyWithTimeout(recoveryToShow, "Recovery key")}>
+            Copy recovery key
+          </button>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={savedRecovery}
+              onChange={(e) => setSavedRecovery(e.target.checked)}
+            />
+            I have saved this recovery key somewhere safe.
+          </label>
+          <button
+            className="primary"
+            disabled={!savedRecovery}
+            onClick={() => run(enterMain)}
+          >
+            Open my vault
+          </button>
+          {notice && <div className="notice">{notice}</div>}
+        </div>
+      </div>
+    );
+  }
+
+  const fileActions = (item: FileItem, full = true) => (
+    <span className="file-actions">
+      <button onClick={() => setPreview(item)}>Preview</button>
+      <button onClick={() => run(() => backend.downloadFile(item))}>
+        Download
+      </button>
+      {full && (
+        <>
+          <button onClick={() => renameFile(item)}>Rename</button>
+          <ReplaceButton onPick={(f) => replaceFileWith(item, f)} />
+          <button className="danger" onClick={() => remove(item)}>
+            Delete
+          </button>
+        </>
+      )}
+    </span>
+  );
+
+  const fileCard = (item: FileItem) => (
+    <article key={item.id} className="card item">
+      <div className="item-head">
+        <strong>
+          {mimeIcon(item.mime, item.name)} {item.name}
+        </strong>
+        <span className="muted small">
+          {new Date(item.updated_at * 1000).toLocaleString()}
+        </span>
+      </div>
+      {item.tags.length > 0 && (
+        <div className="tags">
+          {item.tags.map((t) => (
+            <span key={t} className="tag">{t}</span>
+          ))}
+        </div>
+      )}
+      <label className="small">
+        Tags (comma separated)
+        <input
+          key={item.id + item.tags.join(",")}
+          defaultValue={item.tags.join(", ")}
+          placeholder="e.g. documents, 2026"
+          onBlur={(e) => saveFileTags(item, e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+          }}
+        />
+      </label>
+      <div className="row">{fileActions(item)}</div>
+    </article>
+  );
+
+  return (
+    <div className={draft ? "layout editor-open" : "layout"}>
+      {!draft && (
+      <header>
+        <div className="brand">
+          <img className="brand-logo" src={myVaultLogo} alt="" />
+          <h1>MyVault</h1>
+        </div>
+        <div className="header-actions">
+          <button onClick={() => openDraft(blankNote())}>+ Note</button>
+          <button onClick={() => openDraft(blankSecret())}>+ Secret</button>
+          <button onClick={() => setFilter("file")}>+ File</button>
+          {themeToggle}
+          <button onClick={() => setShowSettings(!showSettings)}>Settings</button>
+          <button onClick={doLock}>Lock</button>
+        </div>
+      </header>
+      )}
+
+      {error && <div className="error">{error}</div>}
+      {notice && <div className="notice">{notice}</div>}
+
+      {!draft && showSettings && (
+        <section className="card">
+          <h2>Settings</h2>
+          <div className="row">
+            <button
+              onClick={() =>
+                run(async () => {
+                  await backend.exportBackup();
+                  flash("Encrypted backup exported.");
+                })
+              }
+            >
+              Export encrypted backup
+            </button>
+            <button
+              onClick={() =>
+                run(async () => {
+                  await backend.importBackup();
+                  await doLock();
+                  flash("Backup imported. Unlock with its password.");
+                })
+              }
+            >
+              Import encrypted backup (replaces current vault)
+            </button>
+          </div>
+          <h3>Change master password</h3>
+          <div className="row">
+            <input
+              type="password" placeholder="Current password" value={curPw}
+              onChange={(e) => setCurPw(e.target.value)}
+            />
+            <input
+              type="password" placeholder="New password (min 10 chars)" value={newPw}
+              onChange={(e) => setNewPw(e.target.value)}
+            />
+            <button
+              disabled={busy}
+              onClick={() =>
+                run(async () => {
+                  if (newPw.length < 10)
+                    throw new Error("New password must be at least 10 characters.");
+                  await backend.changePassword(curPw, newPw);
+                  setCurPw("");
+                  setNewPw("");
+                  flash("Master password changed. Recovery key still works.");
+                })
+              }
+            >
+              Change password
+            </button>
+          </div>
+          <p className="muted small">
+            Auto-lock after 5 minutes idle. Copied passwords clear from the
+            clipboard after 30 seconds. Files up to 100 MB each, encrypted
+            like everything else.
+          </p>
+        </section>
+      )}
+
+      {!draft && (
+      <div className="toolbar">
+        <input
+          className="search"
+          placeholder="Search titles, tags, notes, usernames, file names…"
+          value={query} onChange={(e) => setQuery(e.target.value)}
+        />
+        {(
+          [
+            ["all", "All"],
+            ["note", "Notes"],
+            ["secret", "Secrets"],
+            ["file", "Files"],
+          ] as [Filter, string][]
+        ).map(([f, label]) => (
+          <button
+            key={f}
+            className={filter === f ? "tab active" : "tab"}
+            onClick={() => setFilter(f)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      )}
+
+      <main className={draft ? "editor-main" : "columns"}>
+        {!draft && (
+        <section className="list">
+          {filter === "file" && (
+            <DropZone
+              label="Drop files here to store them encrypted (max 100 MB each), or"
+              onFiles={(files) =>
+                run(async () => {
+                  await uploadFiles(files, null, false);
+                  flash(`${files.length} file(s) added (encrypted).`);
+                })
+              }
+            />
+          )}
+          {visible.length === 0 && (
+            <p className="muted">
+              {filter === "file"
+                ? "No standalone files yet. Drop files above to add some."
+                : "Nothing here yet. Add a note, a secret, or a file."}
+            </p>
+          )}
+          {visible.map((item) => {
+            if (isFile(item)) return fileCard(item);
+            // Privacy: list cards show the title only (plus date/tags).
+            // Never preview note/secret contents here — opening the item
+            // full-screen is the only place contents are shown.
+            return (
+              <article key={item.id} className="card item">
+                <div className="item-head">
+                  <button
+                    className="item-title"
+                    onClick={() => openDraft({ ...item })}
+                    title={item.kind === "note" ? "Open note full screen" : "Open secret full screen"}
+                  >
+                    {item.kind === "note" ? "📝" : "🔑"} {item.title}
+                  </button>
+                  <span className="muted small">
+                    {new Date(item.updated_at * 1000).toLocaleString()}
+                  </span>
+                </div>
+                {item.tags.length > 0 && (
+                  <div className="tags">
+                    {item.tags.map((t) => (
+                      <span key={t} className="tag">{t}</span>
+                    ))}
+                  </div>
+                )}
+                <div className="row">
+                  <button onClick={() => openDraft({ ...item })}>Edit</button>
+                  <button className="danger" onClick={() => remove(item)}>Delete</button>
+                </div>
+              </article>
+            );
+          })}
+
+          {filter === "file" && attachedFiles.length > 0 && (
+            <>
+              <h3 className="muted">Attached &amp; embedded files</h3>
+              {attachedFiles.map((f) => (
+                <article key={f.id} className="card item">
+                  <div className="item-head">
+                    <strong>
+                      {mimeIcon(f.mime, f.name)} {f.name}
+                    </strong>
+                  </div>
+                  <div className="row">{fileActions(f, false)}</div>
+                </article>
+              ))}
+            </>
+          )}
+        </section>
+        )}
+
+        {draft && (
+          <section className="card editor editor-fullscreen" aria-label={draft.kind === "note" ? "Note editor" : "Secret editor"}>
+            <div className="editor-topbar">
+              <button className="back-button" onClick={closeDraft}>
+                ← Back to list
+              </button>
+              <h2>
+                {items.some((i) => i.id === draft.id) ? "Edit" : "New"}{" "}
+                {draft.kind === "note" ? "note" : "secret"}
+              </h2>
+              <span className="muted small" aria-live="polite">
+                {saveStatus === "saving" && "Saving…"}
+                {saveStatus === "saved" && "Saved ✓"}
+                {saveStatus === "error" && "Save failed"}
+                {saveStatus === "" &&
+                  (draft.title.trim() ? "" : "Add a title to autosave")}
+              </span>
+              {themeToggle}
+            </div>
+            <label>
+              Title
+              <input
+                value={draft.title} autoFocus
+                onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+              />
+            </label>
+            {draft.kind === "secret" && (
+              <>
+                <label>
+                  Website / service
+                  <input
+                    value={draft.website}
+                    onChange={(e) => setDraft({ ...draft, website: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Username
+                  <input
+                    value={draft.username}
+                    onChange={(e) => setDraft({ ...draft, username: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Password
+                  <input
+                    value={draft.password}
+                    onChange={(e) => setDraft({ ...draft, password: e.target.value })}
+                  />
+                </label>
+                <div className="row">
+                  <button
+                    onClick={() => copyWithTimeout(draft.username, "Username")}
+                    disabled={!draft.username}
+                  >
+                    Copy username
+                  </button>
+                  <button
+                    onClick={() => copyWithTimeout(draft.password, "Password")}
+                    disabled={!draft.password}
+                  >
+                    Copy password
+                  </button>
+                </div>
+                <div className="row">
+                  <label className="inline">
+                    Length
+                    <input
+                      type="number" min={8} max={64} value={genLen}
+                      onChange={(e) => setGenLen(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="check inline">
+                    <input
+                      type="checkbox" checked={genSymbols}
+                      onChange={(e) => setGenSymbols(e.target.checked)}
+                    />
+                    Symbols
+                  </label>
+                  <button
+                    onClick={() =>
+                      run(async () => {
+                        const pw = await backend.generatePassword(genLen, genSymbols);
+                        setDraft((prev) =>
+                          prev && prev.kind === "secret"
+                            ? { ...prev, password: pw }
+                            : prev,
+                        );
+                      })
+                    }
+                  >
+                    Generate password
+                  </button>
+                </div>
+                <div className="editor-body-field">
+                  <div className="field-label">Notes</div>
+                  <RichEditor
+                    key={draft.id}
+                    initialDoc={draft.notes_doc ?? null}
+                    legacyText={draft.notes || draft.notes_text || ""}
+                    onChange={(doc, plainText) =>
+                      setDraft((prev) =>
+                        prev && prev.kind === "secret" && prev.id === draft.id
+                          ? { ...prev, notes_doc: doc, notes_text: plainText }
+                          : prev,
+                      )
+                    }
+                    onUploadInlineImage={uploadInlineImage}
+                    resolveImageUrl={resolveImageUrl}
+                    onAttachFiles={attachToDraft}
+                  />
+                </div>
+              </>
+            )}
+            {draft.kind === "note" && (
+              <div className="editor-body-field">
+                <div className="field-label">Note</div>
+                <RichEditor
+                  key={draft.id}
+                  initialDoc={draft.doc ?? null}
+                  legacyText={draft.body || draft.body_text || ""}
+                  onChange={(doc, plainText) =>
+                    setDraft((prev) =>
+                      prev && prev.kind === "note" && prev.id === draft.id
+                        ? { ...prev, doc, body_text: plainText }
+                        : prev,
+                    )
+                  }
+                  onUploadInlineImage={uploadInlineImage}
+                  resolveImageUrl={resolveImageUrl}
+                  onAttachFiles={attachToDraft}
+                />
+              </div>
+            )}
+            <label>
+              Tags (comma separated)
+              <input
+                value={tagsText}
+                onChange={(e) => {
+                  setTagsText(e.target.value);
+                  setDraft({ ...draft, tags: parseTags(e.target.value) });
+                }}
+              />
+            </label>
+
+            <AttachmentsPanel
+              files={draftAttachments}
+              onFiles={attachToDraft}
+              renderActions={(f) => fileActions(f)}
+            />
+
+            <div className="row">
+              <button className="primary" disabled={busy} onClick={saveDraft}>
+                Save encrypted
+              </button>
+              <button onClick={closeDraft}>← Back to list</button>
+            </div>
+          </section>
+        )}
+      </main>
+
+      {preview && (
+        <PreviewModal
+          item={preview}
+          onClose={() => setPreview(null)}
+          onDownload={() => run(() => backend.downloadFile(preview))}
+        />
+      )}
+    </div>
+  );
+}
+
+// ---- Shared pieces -----------------------------------------------------------
+
+function ReplaceButton({ onPick }: { onPick: (file: File) => void }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  return (
+    <>
+      <button onClick={() => inputRef.current?.click()}>Replace</button>
+      <input
+        ref={inputRef}
+        type="file"
+        hidden
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = "";
+          if (f) onPick(f);
+        }}
+      />
+    </>
+  );
+}
+
+function DropZone({
+  label,
+  onFiles,
+}: {
+  label: string;
+  onFiles: (files: File[]) => void;
+}) {
+  const [over, setOver] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  return (
+    <div
+      className={over ? "dropzone over" : "dropzone"}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setOver(true);
+      }}
+      onDragLeave={() => setOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setOver(false);
+        const files = Array.from(e.dataTransfer.files);
+        if (files.length) onFiles(files);
+      }}
+    >
+      <span className="muted">{label}</span>
+      <button onClick={() => inputRef.current?.click()}>Choose files…</button>
+      <input
+        ref={inputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? []);
+          e.target.value = "";
+          if (files.length) onFiles(files);
+        }}
+      />
+    </div>
+  );
+}
+
+function AttachmentsPanel({
+  files,
+  onFiles,
+  renderActions,
+}: {
+  files: FileItem[];
+  onFiles: (files: File[]) => void;
+  renderActions: (f: FileItem) => React.ReactNode;
+}) {
+  return (
+    <div className="attachments">
+      <div className="field-label">Attachments</div>
+      {files.length === 0 && (
+        <p className="muted small">No attachments yet.</p>
+      )}
+      {files.map((f) => (
+        <div key={f.id} className="attachment-row">
+          <span className="attachment-name">
+            {mimeIcon(f.mime, f.name)} {f.name}
+          </span>
+          <span className="muted small">{formatSize(f.size)}</span>
+          {renderActions(f)}
+        </div>
+      ))}
+      <DropZone
+        label="Drop files to attach (max 100 MB each), or"
+        onFiles={onFiles}
+      />
+    </div>
+  );
+}
+
+function PreviewModal({
+  item,
+  onClose,
+  onDownload,
+}: {
+  item: FileItem;
+  onClose: () => void;
+  onDownload: () => void;
+}) {
+  const kind = previewKind(item.name, item.mime);
+  const tooLarge = previewTooLarge(kind, item.size);
+  const isDocument =
+    kind === "docx" || kind === "xlsx" || kind === "csv" ||
+    kind === "markdown" || kind === "text";
+  const [url, setUrl] = useState<string | null>(null);
+  const [data, setData] = useState<Uint8Array | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (kind === "unsupported" || tooLarge) return;
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    backend
+      .getFileData(item.id)
+      .then((bytes) => {
+        if (cancelled) return;
+        if (kind === "image" || kind === "pdf") {
+          const copy = new Uint8Array(bytes);
+          objectUrl = URL.createObjectURL(
+            new Blob([copy.buffer], { type: item.mime }),
+          );
+          if (cancelled) URL.revokeObjectURL(objectUrl);
+          else setUrl(objectUrl);
+        } else {
+          setData(new Uint8Array(bytes));
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [item.id, item.mime, item.updated_at, kind, tooLarge]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const capMb = Math.round(
+    (kind === "docx" || kind === "xlsx"
+      ? PREVIEW_CAPS.officeBytes
+      : PREVIEW_CAPS.textBytes) /
+      (1024 * 1024),
+  );
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div
+        className={isDocument ? "modal modal-wide card" : "modal card"}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="item-head">
+          <strong>
+            {mimeIcon(item.mime, item.name)} {item.name}
+          </strong>
+          <span className="muted small">
+            {formatSize(item.size)} · {item.mime}
+          </span>
+        </div>
+        {error && <div className="error">{error}</div>}
+        {kind === "unsupported" && (
+          <p className="muted">
+            No preview for this file type (legacy .doc/.xls, PowerPoint,
+            archives, and similar are download-only) — download it to open
+            it in its own app.
+          </p>
+        )}
+        {tooLarge && (
+          <p className="muted">
+            This file is too large to preview in the app (preview limit{" "}
+            {capMb} MB for this type) — download it to open it. The vault
+            itself still stores files up to 100 MB.
+          </p>
+        )}
+        {!error && !tooLarge && kind !== "unsupported" && !url && !data && (
+          <p className="muted">Decrypting…</p>
+        )}
+        {url && kind === "image" && (
+          <img className="preview-image" src={url} alt={item.name} />
+        )}
+        {url && kind === "pdf" && (
+          <iframe className="preview-pdf" src={url} title={item.name} />
+        )}
+        {data && isDocument && (
+          <Suspense fallback={<p className="muted">Loading preview…</p>}>
+            <DocumentPreview item={item} data={data} />
+          </Suspense>
+        )}
+        <div className="row">
+          <button onClick={onDownload}>Download</button>
+          <button onClick={onClose}>Close</button>
+        </div>
+      </div>
+    </div>
+  );
+}

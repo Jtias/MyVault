@@ -1,0 +1,8 @@
+node_modules/
+dist/
+target/
+src-tauri/target/
+src-tauri/gen/
+*.evault.json
+vault-backup*.json
+.DS_Store

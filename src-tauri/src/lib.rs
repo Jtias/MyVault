@@ -1,0 +1,263 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use tauri::{AppHandle, Manager, State};
+use uuid::Uuid;
+use vault_core::{
+    b64_decode, b64_encode, generate_password, FileMeta, Item, UnlockedVault, VaultFile,
+};
+
+struct Session {
+    vault: UnlockedVault,
+}
+
+#[derive(Default)]
+struct AppState {
+    session: Mutex<Option<Session>>,
+}
+
+fn vault_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("vault.evault.json"))
+}
+
+/// Atomic write: temp file in same directory, then rename.
+fn write_atomic(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn persist(app: &AppHandle, vault: &UnlockedVault) -> Result<(), String> {
+    let file = vault.serialize().map_err(|e| e.to_string())?;
+    let bytes = file.to_bytes().map_err(|e| e.to_string())?;
+    write_atomic(&vault_path(app)?, &bytes)
+}
+
+fn read_vault_file(app: &AppHandle) -> Result<VaultFile, String> {
+    let path = vault_path(app)?;
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    VaultFile::from_bytes(&bytes).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn vault_exists(app: AppHandle) -> Result<bool, String> {
+    Ok(vault_path(&app)?.exists())
+}
+
+/// Creates a new vault. Returns the recovery key (shown once by the UI).
+#[tauri::command]
+fn create_vault(
+    app: AppHandle,
+    state: State<AppState>,
+    password: String,
+) -> Result<String, String> {
+    if vault_path(&app)?.exists() {
+        return Err("A vault already exists on this device.".into());
+    }
+    let (vault, file, recovery) = UnlockedVault::create(&password).map_err(|e| e.to_string())?;
+    let bytes = file.to_bytes().map_err(|e| e.to_string())?;
+    write_atomic(&vault_path(&app)?, &bytes)?;
+    *state.session.lock().unwrap() = Some(Session { vault });
+    Ok(recovery)
+}
+
+#[tauri::command]
+fn unlock(app: AppHandle, state: State<AppState>, password: String) -> Result<(), String> {
+    let file = read_vault_file(&app)?;
+    let vault = UnlockedVault::unlock_with_password(&file, &password).map_err(|e| e.to_string())?;
+    *state.session.lock().unwrap() = Some(Session { vault });
+    Ok(())
+}
+
+#[tauri::command]
+fn unlock_recovery(
+    app: AppHandle,
+    state: State<AppState>,
+    recovery_key: String,
+) -> Result<(), String> {
+    let file = read_vault_file(&app)?;
+    let vault =
+        UnlockedVault::unlock_with_recovery_key(&file, &recovery_key).map_err(|e| e.to_string())?;
+    *state.session.lock().unwrap() = Some(Session { vault });
+    Ok(())
+}
+
+#[tauri::command]
+fn lock(state: State<AppState>) {
+    // Dropping the session zeroizes the vault key.
+    *state.session.lock().unwrap() = None;
+}
+
+#[tauri::command]
+fn is_unlocked(state: State<AppState>) -> bool {
+    state.session.lock().unwrap().is_some()
+}
+
+#[tauri::command]
+fn list_items(state: State<AppState>) -> Result<Vec<Item>, String> {
+    let guard = state.session.lock().unwrap();
+    let session = guard.as_ref().ok_or("Vault is locked.")?;
+    Ok(session.vault.items().to_vec())
+}
+
+#[tauri::command]
+fn save_item(app: AppHandle, state: State<AppState>, item: Item) -> Result<Vec<Item>, String> {
+    let mut guard = state.session.lock().unwrap();
+    let session = guard.as_mut().ok_or("Vault is locked.")?;
+    session.vault.upsert(item);
+    persist(&app, &session.vault)?;
+    Ok(session.vault.items().to_vec())
+}
+
+#[tauri::command]
+fn delete_item(app: AppHandle, state: State<AppState>, id: Uuid) -> Result<Vec<Item>, String> {
+    let mut guard = state.session.lock().unwrap();
+    let session = guard.as_mut().ok_or("Vault is locked.")?;
+    session.vault.delete(id).map_err(|e| e.to_string())?;
+    persist(&app, &session.vault)?;
+    Ok(session.vault.items().to_vec())
+}
+
+/// Encrypt and store a new file (bytes arrive base64-encoded over IPC).
+/// Returns the updated item list.
+#[tauri::command]
+fn upload_file(
+    app: AppHandle,
+    state: State<AppState>,
+    meta: FileMeta,
+    data_b64: String,
+) -> Result<Vec<Item>, String> {
+    let data = b64_decode(&data_b64).map_err(|e| e.to_string())?;
+    let mut guard = state.session.lock().unwrap();
+    let session = guard.as_mut().ok_or("Vault is locked.")?;
+    session
+        .vault
+        .add_file(meta, &data)
+        .map_err(|e| e.to_string())?;
+    persist(&app, &session.vault)?;
+    Ok(session.vault.items().to_vec())
+}
+
+/// Replace a file's contents/name/mime. Returns the updated item list.
+#[tauri::command]
+fn replace_file(
+    app: AppHandle,
+    state: State<AppState>,
+    id: Uuid,
+    name: String,
+    mime: String,
+    data_b64: String,
+) -> Result<Vec<Item>, String> {
+    let data = b64_decode(&data_b64).map_err(|e| e.to_string())?;
+    let mut guard = state.session.lock().unwrap();
+    let session = guard.as_mut().ok_or("Vault is locked.")?;
+    session
+        .vault
+        .replace_file(id, name, mime, &data)
+        .map_err(|e| e.to_string())?;
+    persist(&app, &session.vault)?;
+    Ok(session.vault.items().to_vec())
+}
+
+/// Decrypt a file and return its bytes base64-encoded (e.g. for image
+/// previews). Nothing is written to disk.
+#[tauri::command]
+fn get_file_data(state: State<AppState>, id: Uuid) -> Result<String, String> {
+    let guard = state.session.lock().unwrap();
+    let session = guard.as_ref().ok_or("Vault is locked.")?;
+    let data = session.vault.file_data(id).map_err(|e| e.to_string())?;
+    Ok(b64_encode(&data))
+}
+
+/// Decrypt a file and write the plaintext only to `dest`, the path the
+/// user chose in the save dialog.
+#[tauri::command]
+fn download_file(state: State<AppState>, id: Uuid, dest: String) -> Result<(), String> {
+    let data = {
+        let guard = state.session.lock().unwrap();
+        let session = guard.as_ref().ok_or("Vault is locked.")?;
+        session.vault.file_data(id).map_err(|e| e.to_string())?
+    };
+    fs::write(&dest, &*data).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn change_password(
+    app: AppHandle,
+    state: State<AppState>,
+    current: String,
+    new: String,
+) -> Result<(), String> {
+    let mut guard = state.session.lock().unwrap();
+    let session = guard.as_mut().ok_or("Vault is locked.")?;
+    session
+        .vault
+        .change_password(&current, &new)
+        .map_err(|e| e.to_string())?;
+    persist(&app, &session.vault)
+}
+
+#[tauri::command]
+fn generate(length: usize, symbols: bool) -> String {
+    generate_password(length.clamp(8, 128), symbols)
+}
+
+/// Copy the (already encrypted) vault file to a user-chosen backup path.
+#[tauri::command]
+fn export_backup(app: AppHandle, dest: String) -> Result<(), String> {
+    let src = vault_path(&app)?;
+    let bytes = fs::read(&src).map_err(|e| e.to_string())?;
+    // Validate before exporting so we never hand back a corrupt backup.
+    VaultFile::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    write_atomic(&PathBuf::from(dest), &bytes)
+}
+
+/// Replace the local vault with an imported encrypted backup, then lock.
+/// The imported file is validated as a vault file first; unlocking still
+/// requires its master password / recovery key.
+#[tauri::command]
+fn import_backup(app: AppHandle, state: State<AppState>, src: String) -> Result<(), String> {
+    let bytes = fs::read(&src).map_err(|e| e.to_string())?;
+    VaultFile::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    write_atomic(&vault_path(&app)?, &bytes)?;
+    *state.session.lock().unwrap() = None;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            vault_exists,
+            create_vault,
+            unlock,
+            unlock_recovery,
+            lock,
+            is_unlocked,
+            list_items,
+            save_item,
+            delete_item,
+            upload_file,
+            replace_file,
+            get_file_data,
+            download_file,
+            change_password,
+            generate,
+            export_backup,
+            import_backup
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running MyVault");
+}
