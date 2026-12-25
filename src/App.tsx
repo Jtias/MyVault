@@ -13,6 +13,7 @@ import RichEditor from "./editor/RichEditor";
 import SyncPanel from "./SyncPanel";
 import { autoSync, type AutoSyncStatus } from "./auto-sync";
 import { recordLocalVaultModified, type ConflictChoice } from "./sync";
+import { isDraftDirty, snapshotOfDraft } from "./draft-dirty";
 import myVaultLogo from "./assets/myvault-logo.png";
 import {
   PREVIEW_CAPS,
@@ -26,7 +27,6 @@ const DocumentPreview = lazy(() => import("./preview/DocumentPreview"));
 
 const AUTO_LOCK_MS = 5 * 60 * 1000;
 const CLIPBOARD_CLEAR_MS = 30 * 1000;
-const AUTOSAVE_MS = 800;
 const MAX_FILE_BYTES = 100 * 1024 * 1024;
 
 type Theme = "dark" | "light";
@@ -85,6 +85,7 @@ type Screen = "loading" | "setup" | "unlock" | "recovery-show" | "main";
 type Filter = "all" | "note" | "secret" | "file";
 type Draft = NoteItem | SecretItem;
 type SaveStatus = "" | "saving" | "saved" | "error";
+type PendingExit = "close" | "lock" | null;
 
 const now = () => Math.floor(Date.now() / 1000);
 const parseTags = (s: string) =>
@@ -210,8 +211,7 @@ function normalizeDraft(item: Draft): Draft {
 }
 
 /** Snapshot for dirty-checking (updated_at changes on every save). */
-const snapshotOf = (d: Draft) =>
-  JSON.stringify({ ...d, updated_at: 0, attachment_ids: [] });
+const snapshotOf = (d: Draft) => snapshotOfDraft(d);
 
 function checkFileSize(file: File) {
   if (file.size > MAX_FILE_BYTES)
@@ -245,6 +245,8 @@ export default function App() {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [tagsText, setTagsText] = useState("");
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("");
+  const [savedAt, setSavedAt] = useState<number | null>(null);
+  const [pendingExit, setPendingExit] = useState<PendingExit>(null);
   const [notice, setNotice] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [curPw, setCurPw] = useState("");
@@ -267,9 +269,8 @@ export default function App() {
   draftRef.current = draft;
   screenRef.current = screen;
   const savedSnapshot = useRef<string>("");
-  const autosaveTimer = useRef<number | undefined>(undefined);
-  // Inline-image uploads in flight: autosave must wait, or backend GC could
-  // delete a just-uploaded image before the doc referencing it is saved.
+  // Inline-image uploads in flight (explicit action; parent must be saved
+  // first so backend GC cannot delete a just-uploaded image).
   const inlineUploads = useRef(0);
 
   const flash = (msg: string) => {
@@ -278,6 +279,9 @@ export default function App() {
   };
 
   const doLock = useCallback(async () => {
+    // Flush any pending push before locking (best effort; captured
+    // permission lets it finish as the UI locks).
+    void autoSync.flush("lock");
     autoSync.notifyLocked();
     autoConflictResolve.current?.("cancel");
     autoConflictResolve.current = null;
@@ -303,7 +307,8 @@ export default function App() {
     setShowSyncRestore(false);
     setSaveStatus("");
     savedSnapshot.current = "";
-    window.clearTimeout(autosaveTimer.current);
+    setPendingExit(null);
+    setSavedAt(null);
     setScreen("unlock");
     try {
       await backend.lock();
@@ -351,7 +356,7 @@ export default function App() {
   }, [draft, screen]);
 
   // Another tab changed/imported the vault: lock here rather than let a
-  // stale whole-vault autosave overwrite newer state.
+  // stale whole-vault save overwrite newer state.
   useEffect(() => {
     return onVaultChangedElsewhere(() => {
       if (screen === "main") void doLock();
@@ -449,15 +454,31 @@ export default function App() {
     window.setTimeout(() => backend.clearClipboardIfMatches(text), CLIPBOARD_CLEAR_MS);
   };
 
-  // ---- Draft lifecycle / autosave -------------------------------------------
+  // ---- Draft lifecycle: save-only (no autosave) ---------------------------
+  // Typing/editing only changes local draft state. Nothing is written to
+  // the vault and no sync is triggered until the user presses Save (or a
+  // discrete explicit action such as attaching a file, after confirming
+  // the save). Save then syncs immediately.
+
+  const isDirty = (d: Draft | null): boolean =>
+    isDraftDirty(d, savedSnapshot.current);
+  const draftDirty = isDirty(draft);
 
   const openDraft = (item: Draft) => {
     const d = normalizeDraft(item);
     savedSnapshot.current = snapshotOf(d);
     setTagsText(d.tags.join(", "));
     setSaveStatus("");
+    setSavedAt(null);
+    setPendingExit(null);
     setDraft(d);
   };
+
+  /** Discrete explicit vault change: sync immediately, no debounce wait. */
+  const vaultChangedImmediate = useCallback(() => {
+    autoSync.notifyVaultChanged();
+    void autoSync.flush("change");
+  }, []);
 
   const persistDraft = useCallback(async (d: Draft): Promise<Draft> => {
     setSaveStatus("saving");
@@ -472,7 +493,10 @@ export default function App() {
       itemsRef.current = list;
       savedSnapshot.current = snapshotOf(d);
       setSaveStatus("saved");
+      setSavedAt(Date.now());
+      // Saved -> sync immediately (flush, no debounce).
       autoSync.notifyVaultChanged();
+      void autoSync.flush("save");
       return toSave;
     } catch (e) {
       setSaveStatus("error");
@@ -480,69 +504,116 @@ export default function App() {
     }
   }, []);
 
-  // Autosave ~800ms after the last change, once a title exists (typing a
-  // title on a brand-new item creates it; untouched drafts are not saved).
-  useEffect(() => {
-    window.clearTimeout(autosaveTimer.current);
-    if (!draft || !draft.title.trim()) return;
-    if (snapshotOf(draft) === savedSnapshot.current) return;
-    const d = draft;
-    const attempt = () => {
-      if (inlineUploads.current > 0) {
-        autosaveTimer.current = window.setTimeout(attempt, AUTOSAVE_MS);
-        return;
-      }
-      persistDraft(d).catch((e) =>
-        setError(e instanceof Error ? e.message : String(e)),
-      );
-    };
-    autosaveTimer.current = window.setTimeout(attempt, AUTOSAVE_MS);
-    return () => window.clearTimeout(autosaveTimer.current);
-  }, [draft, persistDraft]);
-
   /**
-   * Make sure the current draft exists in the vault (so files can be
-   * attached to it). A blank title becomes "Untitled" for this purpose.
+   * Attachments/inline images need the parent item to exist in the vault.
+   * That is an explicit user action, but it must never silently save
+   * unsaved edits: ask first, and abort the attach if they decline.
    */
   const ensureDraftSaved = useCallback(async (): Promise<Draft> => {
     let d = draftRef.current;
     if (!d) throw new Error("Open a note or secret first.");
+    const exists = itemsRef.current.some((i) => i.id === d!.id);
+    if (exists && snapshotOf(d) === savedSnapshot.current) return d;
+    if (
+      !window.confirm(
+        "Save this " +
+          (d.kind === "note" ? "note" : "secret") +
+          " first? Attachments are stored with the saved item, and saving syncs immediately.",
+      )
+    )
+      throw new Error("Attachment cancelled — save the item first.");
     if (!d.title.trim()) {
       d = { ...d, title: "Untitled" };
       setDraft(d);
       draftRef.current = d;
     }
-    const exists = itemsRef.current.some((i) => i.id === d!.id);
-    if (!exists || snapshotOf(d) !== savedSnapshot.current) {
-      window.clearTimeout(autosaveTimer.current);
-      d = await persistDraft(d);
-    }
-    return d;
+    return persistDraft(d);
   }, [persistDraft]);
 
   const saveDraft = () =>
     run(async () => {
       if (!draft) return;
       if (!draft.title.trim()) throw new Error("Title is required.");
-      window.clearTimeout(autosaveTimer.current);
+      if (!isDirty(draft)) return;
       await persistDraft(draft);
-      setDraft(null);
-      draftRef.current = null;
-      autoSync.notifyEditingEnded();
-      flash("Saved (encrypted).");
+      flash("Saved (encrypted). Syncing now.");
     });
 
-  /** Back to the list, flushing any pending autosave first. */
-  const closeDraft = () =>
+  const finishCloseDraft = () => {
+    setDraft(null);
+    draftRef.current = null;
+    setPendingExit(null);
+    autoSync.notifyEditingEnded();
+    void autoSync.flush("editor-close");
+  };
+
+  /** Back to the list. Unsaved changes prompt Save / Discard / Cancel. */
+  const closeDraft = () => {
+    if (!draft) return;
+    if (isDirty(draft)) {
+      setPendingExit("close");
+      return;
+    }
+    finishCloseDraft();
+  };
+
+  /** Manual lock. Unsaved editor changes prompt first. */
+  const requestLock = () => {
+    if (draftRef.current && isDirty(draftRef.current)) {
+      setPendingExit("lock");
+      return;
+    }
+    void doLock();
+  };
+
+  const resolvePendingExit = (choice: "save" | "discard" | "cancel") =>
     run(async () => {
-      if (!draft) return;
-      window.clearTimeout(autosaveTimer.current);
-      if (draft.title.trim() && snapshotOf(draft) !== savedSnapshot.current)
-        await persistDraft(draft);
-      setDraft(null);
-      draftRef.current = null;
-      autoSync.notifyEditingEnded();
+      const exit = pendingExit;
+      if (choice === "cancel" || !exit) {
+        setPendingExit(null);
+        return;
+      }
+      if (choice === "save") {
+        const d = draftRef.current;
+        if (!d) return;
+        if (!d.title.trim()) throw new Error("Title is required to save.");
+        await persistDraft(d);
+      }
+      // "discard" intentionally drops unsaved draft edits only; the saved
+      // vault (and any already-saved unsynced changes) is untouched.
+      setPendingExit(null);
+      if (exit === "lock") {
+        setDraft(null);
+        draftRef.current = null;
+        await doLock();
+      } else {
+        finishCloseDraft();
+      }
     });
+
+  // Warn before browser tab close/reload with unsaved editor changes.
+  useEffect(() => {
+    if (!draftDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [draftDirty]);
+
+  // Ctrl/Cmd+S saves (and therefore syncs) instead of browser save-page.
+  useEffect(() => {
+    if (!draft) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        saveDraft();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft, busy]);
 
   const remove = (item: Item) =>
     run(async () => {
@@ -558,7 +629,7 @@ export default function App() {
       const list = await backend.deleteItem(item.id);
       setItems(list);
       itemsRef.current = list;
-      autoSync.notifyVaultChanged();
+      vaultChangedImmediate();
       if (draft?.id === item.id) {
         setDraft(null);
         draftRef.current = null;
@@ -588,10 +659,10 @@ export default function App() {
         setItems(list);
         itemsRef.current = list;
       }
-      if (files.length > 0) autoSync.notifyVaultChanged();
+      if (files.length > 0) vaultChangedImmediate();
       return list;
     },
-    [],
+    [vaultChangedImmediate],
   );
 
   /** RichEditor: embed an image. Returns the new file item's id. */
@@ -650,7 +721,7 @@ export default function App() {
       });
       setItems(list);
       itemsRef.current = list;
-      autoSync.notifyVaultChanged();
+      vaultChangedImmediate();
     });
 
   const replaceFileWith = (item: FileItem, file: File) =>
@@ -665,7 +736,7 @@ export default function App() {
       );
       setItems(list);
       itemsRef.current = list;
-      autoSync.notifyVaultChanged();
+      vaultChangedImmediate();
       flash(`Replaced "${item.name}".`);
     });
 
@@ -676,7 +747,7 @@ export default function App() {
       const list = await backend.saveItem({ ...item, tags, updated_at: now() });
       setItems(list);
       itemsRef.current = list;
-      autoSync.notifyVaultChanged();
+      vaultChangedImmediate();
     });
 
   // ---- Listing / search ------------------------------------------------------
@@ -971,11 +1042,13 @@ export default function App() {
                       : autoStatus.phase === "needs-token"
                         ? "Sync: manual"
                         : autoStatus.phase === "idle"
-                          ? "✓ Auto-sync"
+                          ? autoStatus.lastSuccessAt
+                            ? `✓ Synced ${new Date(autoStatus.lastSuccessAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+                            : "✓ Auto-sync"
                           : "Sync: manual"}
           </button>
           <button onClick={() => setShowSettings(!showSettings)}>Settings</button>
-          <button onClick={doLock}>Lock</button>
+          <button onClick={requestLock}>Lock</button>
         </div>
       </header>
       )}
@@ -1040,7 +1113,7 @@ export default function App() {
                   if (newPw.length < 10)
                     throw new Error("New password must be at least 10 characters.");
                   await backend.changePassword(curPw, newPw);
-                  autoSync.notifyVaultChanged();
+                  vaultChangedImmediate();
                   setCurPw("");
                   setNewPw("");
                   flash("Master password changed. Recovery key still works.");
@@ -1169,24 +1242,53 @@ export default function App() {
                 {items.some((i) => i.id === draft.id) ? "Edit" : "New"}{" "}
                 {draft.kind === "note" ? "note" : "secret"}
               </h2>
-              <span className="muted small" aria-live="polite">
-                {saveStatus === "saving" && "Saving…"}
-                {saveStatus === "saved" && "Saved ✓"}
-                {saveStatus === "error" && "Save failed"}
-                {saveStatus === "" &&
-                  (draft.title.trim() ? "" : "Add a title to autosave")}
+              <span
+                className={draftDirty ? "unsaved-indicator" : "muted small"}
+                aria-live="polite"
+              >
+                {saveStatus === "saving"
+                  ? "Saving…"
+                  : saveStatus === "error"
+                    ? "Save failed"
+                    : draftDirty
+                      ? "● Unsaved changes"
+                      : savedAt
+                        ? `Saved ${new Date(savedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✓`
+                        : "Saved ✓"}
+              </span>
+              <span className="muted small sync-indicator" title={autoStatus.message}>
+                {autoStatus.phase === "syncing"
+                  ? "⟳ Syncing…"
+                  : autoStatus.phase === "idle" && autoStatus.lastSuccessAt
+                    ? `✓ Synced ${new Date(autoStatus.lastSuccessAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+                    : ""}
               </span>
               {themeToggle}
+              <button onClick={requestLock}>Lock</button>
             </div>
-            <label>
-              Title
-              <input
-                value={draft.title} autoFocus
-                onChange={(e) => setDraft({ ...draft, title: e.target.value })}
-              />
-            </label>
+            <div className="editor-meta-row">
+              <label className="editor-title-field">
+                Title
+                <input
+                  value={draft.title} autoFocus
+                  onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+                />
+              </label>
+              <label className="editor-tags-field">
+                Tags
+                <input
+                  value={tagsText}
+                  placeholder="comma separated"
+                  onChange={(e) => {
+                    setTagsText(e.target.value);
+                    setDraft({ ...draft, tags: parseTags(e.target.value) });
+                  }}
+                />
+              </label>
+            </div>
             {draft.kind === "secret" && (
               <>
+              <div className="secret-fields">
                 <label>
                   Website / service
                   <input
@@ -1212,12 +1314,12 @@ export default function App() {
                     onChange={(e) => setDraft({ ...draft, password: e.target.value })}
                   />
                 </label>
-                <div className="row">
+                <div className="row secret-actions">
                   <button onClick={() => setShowSecretPassword(!showSecretPassword)}>
                     {showSecretPassword ? "Hide password" : "Show password"}
                   </button>
                 </div>
-                <div className="row">
+                <div className="row secret-actions">
                   <button
                     onClick={() => copyWithTimeout(draft.username, "Username")}
                     disabled={!draft.username}
@@ -1231,7 +1333,8 @@ export default function App() {
                     Copy password
                   </button>
                 </div>
-                <div className="row">
+              </div>
+                <div className="row secret-actions">
                   <label className="inline">
                     Length
                     <input
@@ -1262,7 +1365,6 @@ export default function App() {
                   </button>
                 </div>
                 <div className="editor-body-field">
-                  <div className="field-label">Notes</div>
                   <RichEditor
                     key={draft.id}
                     initialDoc={draft.notes_doc ?? null}
@@ -1283,7 +1385,6 @@ export default function App() {
             )}
             {draft.kind === "note" && (
               <div className="editor-body-field">
-                <div className="field-label">Note</div>
                 <RichEditor
                   key={draft.id}
                   initialDoc={draft.doc ?? null}
@@ -1301,32 +1402,57 @@ export default function App() {
                 />
               </div>
             )}
-            <label>
-              Tags (comma separated)
-              <input
-                value={tagsText}
-                onChange={(e) => {
-                  setTagsText(e.target.value);
-                  setDraft({ ...draft, tags: parseTags(e.target.value) });
-                }}
-              />
-            </label>
-
             <AttachmentsPanel
               files={draftAttachments}
               onFiles={attachToDraft}
               renderActions={(f) => fileActions(f)}
             />
 
-            <div className="row">
-              <button className="primary" disabled={busy} onClick={saveDraft}>
-                Save encrypted
+            <div className="row editor-save-row">
+              <button
+                className={draftDirty ? "primary save-dirty" : "primary"}
+                disabled={busy || !draftDirty}
+                onClick={saveDraft}
+                title="Save encrypted and sync immediately (Ctrl+S)"
+              >
+                {saveStatus === "saving" ? "Saving…" : "Save"}
               </button>
+              <span className={draftDirty ? "unsaved-indicator" : "muted small"}>
+                {draftDirty
+                  ? "Unsaved changes — not synced until you save"
+                  : savedAt
+                    ? `Saved ${new Date(savedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+                    : ""}
+              </span>
               <button onClick={closeDraft}>← Back to list</button>
             </div>
           </section>
         )}
       </main>
+
+      {pendingExit && (
+        <div className="modal-overlay">
+          <div className="modal card" role="dialog" aria-modal="true">
+            <h2>Unsaved changes</h2>
+            <p className="muted">
+              This {draft?.kind === "secret" ? "secret" : "note"} has changes
+              that have not been saved or synced. Save them now, discard
+              them, or cancel and keep editing?
+            </p>
+            <div className="conflict-actions">
+              <button className="primary" disabled={busy} onClick={() => resolvePendingExit("save")}>
+                Save and {pendingExit === "lock" ? "lock" : "close"}
+              </button>
+              <button className="danger" disabled={busy} onClick={() => resolvePendingExit("discard")}>
+                Discard changes
+              </button>
+              <button disabled={busy} onClick={() => resolvePendingExit("cancel")}>
+                Cancel — keep editing
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {autoConflictOpen && (
         <div className="modal-overlay">
@@ -1465,8 +1591,10 @@ function AttachmentsPanel({
   renderActions: (f: FileItem) => React.ReactNode;
 }) {
   return (
-    <div className="attachments">
-      <div className="field-label">Attachments</div>
+    <details className="attachments" open={files.length > 0}>
+      <summary className="field-label attachments-summary">
+        Attachments{files.length > 0 ? ` (${files.length})` : ""}
+      </summary>
       {files.length === 0 && (
         <p className="muted small">No attachments yet.</p>
       )}
@@ -1483,7 +1611,7 @@ function AttachmentsPanel({
         label="Drop files to attach (max 100 MB each), or"
         onFiles={onFiles}
       />
-    </div>
+    </details>
   );
 }
 

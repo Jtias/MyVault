@@ -34,7 +34,7 @@ import {
   type SyncOutcome,
 } from "./sync";
 
-export const AUTO_PUSH_DEBOUNCE_MS = 4_000;
+export const AUTO_PUSH_DEBOUNCE_MS = 1_000;
 export const AUTO_CHECK_INTERVAL_MS = 3 * 60_000;
 export const FOCUS_CHECK_THROTTLE_MS = 60_000;
 export const LOCK_TTL_MS = 45_000;
@@ -262,6 +262,12 @@ class AutoSyncController {
   private lastFocusCheckAt = 0;
   private started = false;
   private conflictDeferred = false;
+  /** A local change is waiting to be pushed (debounce pending or a
+   *  sync is owed). Flush triggers push it immediately. */
+  private pendingPush = false;
+  /** Flush (lock/hide/exit) captured while unlocked: allow that one
+   *  run to push even though the UI locks/hides right after. */
+  private flushAllowPush = false;
   private editingHeartbeat: number | undefined;
 
   subscribe(cb: (s: AutoSyncStatus) => void): () => void {
@@ -359,12 +365,39 @@ class AutoSyncController {
     window.addEventListener("focus", this.onFocus);
     document.addEventListener("visibilitychange", this.onVisibility);
     window.addEventListener("online", this.onOnline);
+    // Near-immediate sync: flush a pending push when the user leaves
+    // (window blur, tab hide, page exit) instead of waiting out the
+    // debounce. Best effort on pagehide — the browser may not let the
+    // request finish; anything missed syncs on next open/unlock.
+    window.addEventListener("blur", this.onLeave);
+    window.addEventListener("pagehide", this.onLeave);
   }
 
   private onFocus = () => this.focusCheck();
   private onVisibility = () => {
     if (document.visibilityState === "visible") this.focusCheck();
+    else void this.flush("hide");
   };
+  private onLeave = () => {
+    void this.flush("leave");
+  };
+
+  /** Push a pending local change right now (lock, editor close,
+   *  blur/hide/exit). No-op when nothing is pending or auto-sync
+   *  cannot run. Captures push permission at call time so a flush
+   *  started while unlocked still pushes as the UI locks. */
+  flush(reason: string): Promise<void> {
+    if (!this.pendingPush) return Promise.resolve();
+    const ctx = this.hooks?.getContext();
+    if (!ctx?.unlocked) return Promise.resolve();
+    if (!this.availability().ok) return Promise.resolve();
+    this.flushAllowPush = true;
+    return this.scheduler.trigger(`flush-${reason}`);
+  }
+
+  get hasPendingPush(): boolean {
+    return this.pendingPush;
+  }
   private onOnline = () => {
     this.failures = 0;
     void this.scheduler.trigger("online");
@@ -384,6 +417,7 @@ class AutoSyncController {
     // Timestamp the local change for most-recent-wins, even if
     // auto-sync cannot run right now (off / token not remembered).
     recordLocalVaultModified();
+    this.pendingPush = true;
     if (!this.availability().ok) {
       this.refreshIdleStatus();
       return;
@@ -425,7 +459,10 @@ class AutoSyncController {
   /** Locking: cancel pending auto-push; an in-flight sync finishes but
    *  will not start another. Local changes sync after next unlock. */
   notifyLocked() {
-    this.scheduler.cancelScheduled();
+    // A flush started just before locking keeps its captured push
+    // permission; a merely-debounced push is cancelled and syncs
+    // after next unlock instead.
+    if (!this.flushAllowPush) this.scheduler.cancelScheduled();
     this.refreshIdleStatus();
   }
 
@@ -563,7 +600,7 @@ class AutoSyncController {
           return choice;
         },
         auto: {
-          allowPush: ctx.unlocked,
+          allowPush: ctx.unlocked || this.flushAllowPush,
           allowPull:
             !ctx.editing &&
             !isOtherTabEditing(readTabLock(EDITING_KEY), tabId, Date.now()),
@@ -571,6 +608,9 @@ class AutoSyncController {
       };
       const outcome: SyncOutcome = await syncNow(deps);
       this.failures = 0;
+      this.flushAllowPush = false;
+      if (outcome.action === "pushed" || outcome.action === "up-to-date")
+        this.pendingPush = false;
       if (outcome.action === "deferred") {
         this.setStatus({ phase: "deferred", message: outcome.message });
         return;
@@ -611,6 +651,7 @@ class AutoSyncController {
         this.hooks?.onVaultReplaced(outcome.message, !!outcome.resolution);
       void reason;
     } catch (e) {
+      this.flushAllowPush = false;
       const kind = classifySyncError(e);
       const message = e instanceof Error ? e.message : String(e);
       if (kind === "auth") {

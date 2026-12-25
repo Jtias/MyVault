@@ -3,6 +3,7 @@
 // No real token or network is involved.
 
 import {
+  AUTO_PUSH_DEBOUNCE_MS,
   SyncScheduler,
   isOtherTabEditing,
   nextBackoffMs,
@@ -28,6 +29,7 @@ import {
   type SyncSettings,
   type SyncState,
 } from "../src/sync";
+import { isDraftDirty, snapshotOfDraft } from "../src/draft-dirty";
 
 // ---- tiny assert harness ---------------------------------------------------
 let passed = 0;
@@ -416,6 +418,21 @@ async function main() {
     check("manual waits for auto", order.join() === "auto-start");
     release2();
     check("manual runs after auto", (await manual) === 42 && order.join() === "auto-start,auto-end,manual");
+
+    // near-immediate sync: 1s debounce, flush trigger pre-empts it
+    check("auto-push debounce is ~1s", AUTO_PUSH_DEBOUNCE_MS === 1000);
+    const runs4: string[] = [];
+    const sched4 = new SyncScheduler(async (reason) => {
+      runs4.push(reason);
+    }, fakeTimers);
+    sched4.schedule("change", AUTO_PUSH_DEBOUNCE_MS);
+    check("flush waits for debounce timer", timers.size === 1 && runs4.length === 0);
+    await sched4.trigger("flush-editor-close");
+    check("flush runs immediately, cancelling debounce",
+      runs4.length === 1 && runs4[0] === "flush-editor-close" && timers.size === 0);
+    flushTimers();
+    await tick();
+    check("cancelled debounce does not run again", runs4.length === 1);
   }
 
   // ---- auto-sync: backoff, tab lock, error classification -----------------
@@ -587,6 +604,29 @@ async function main() {
     outcome = await syncNow(sc2.deps);
     check("recent-wins: local win deferred while locked",
       outcome.action === "deferred" && sc2.repoR.file?.text === makeVault(92));
+  }
+
+  // ---- save-only editing: dirty logic ----------------------------------
+  {
+    const saved = { kind: "note", id: "1", title: "T", body_text: "a", tags: [], updated_at: 100, attachment_ids: ["x"] };
+    const snap = snapshotOfDraft(saved);
+    check("save-only: unchanged draft is clean", !isDraftDirty({ ...saved }, snap));
+    check("save-only: typing makes draft dirty (no save/sync until Save)",
+      isDraftDirty({ ...saved, body_text: "ab" }, snap));
+    check("save-only: title edit is dirty", isDraftDirty({ ...saved, title: "T2" }, snap));
+    check("save-only: tag edit is dirty", isDraftDirty({ ...saved, tags: ["n"] }, snap));
+    check("save-only: updated_at/attachments alone are not dirty",
+      !isDraftDirty({ ...saved, updated_at: 999, attachment_ids: [] }, snap));
+    check("save-only: no draft is not dirty", !isDraftDirty(null, snap));
+    // Save path: notify + flush runs immediately, not after debounce.
+    let runs = 0;
+    const sched = new SyncScheduler(async () => { runs++; }, {
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+    });
+    sched.schedule("change", AUTO_PUSH_DEBOUNCE_MS);
+    await sched.trigger("flush-save");
+    check("save-only: Save flush syncs immediately", runs === 1);
   }
 
   // hash sanity

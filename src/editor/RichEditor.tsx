@@ -458,7 +458,7 @@ export default function RichEditor(props: RichEditorProps) {
           />
         </div>
       )}
-      <EditorContent editor={editor} />
+      <EditorContent editor={editor} className="rich-editor-scroll" />
       {uploading > 0 && (
         <div className="muted small">Encrypting &amp; embedding image…</div>
       )}
