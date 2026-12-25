@@ -50,6 +50,44 @@ export function textToDoc(text: string): object {
   };
 }
 
+/** Stored doc JSON comes from the vault file, which an imported/shared
+ *  vault controls. TipTap interpolates colour/font-size/alignment attrs
+ *  into style strings, so validate them against allowlists on load to
+ *  prevent CSS injection / external loads / UI redress. */
+const SAFE_COLOR = /^(#[0-9a-f]{3,8}|rgba?\(\s*[\d.]+%?(\s*,\s*[\d.]+%?){2,3}\s*\)|hsla?\(\s*[\d.]+(\s*,\s*[\d.]+%){2}(\s*,\s*[\d.]+%?)?\s*\))$/i;
+export function sanitizeDocAttrs(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(sanitizeDocAttrs);
+  if (!node || typeof node !== "object") return node;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (key === "attrs" && value && typeof value === "object") {
+      const attrs: Record<string, unknown> = {};
+      for (const [ak, av] of Object.entries(value as Record<string, unknown>)) {
+        if (ak === "color" || ak === "backgroundColor") {
+          if (typeof av === "string" && SAFE_COLOR.test(av)) attrs[ak] = av;
+        } else if (ak === "fontSize") {
+          if (typeof av === "string" && FONT_SIZES.includes(av)) attrs[ak] = av;
+        } else if (ak === "textAlign" || ak === "align") {
+          if (av === "left" || av === "center" || av === "right" || av === "justify") attrs[ak] = av;
+        } else if (ak === "target" || ak === "rel" || ak === "class" || ak === "style") {
+          continue; // link/node attrs that could override safe defaults
+        } else if (ak === "href") {
+          if (typeof av === "string" && ALLOWED_LINK.test(av)) attrs[ak] = av;
+        } else if (ak === "width") {
+          if (typeof av === "number" && av > 0 && av <= 4000) attrs[ak] = av;
+          else if (av === null) attrs[ak] = null;
+        } else {
+          attrs[ak] = av;
+        }
+      }
+      out[key] = attrs;
+    } else {
+      out[key] = sanitizeDocAttrs(value);
+    }
+  }
+  return out;
+}
+
 export default function RichEditor(props: RichEditorProps) {
   const {
     initialDoc,
@@ -138,7 +176,7 @@ export default function RichEditor(props: RichEditorProps) {
           resolveImageUrl: (fileId) => cb.current.resolveImageUrl(fileId),
         }),
       ],
-      content: initialDoc ?? textToDoc(legacyText),
+      content: initialDoc ? (sanitizeDocAttrs(initialDoc) as object) : textToDoc(legacyText),
       editable,
       editorProps: {
         attributes: { class: "rich-editor-content", "data-placeholder": placeholder },

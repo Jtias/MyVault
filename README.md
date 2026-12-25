@@ -7,7 +7,7 @@ Web/PWA + desktop app. Data is encrypted locally on your device.
 ## Run locally
 
 ```bash
-npm install
+npm ci
 npm run dev
 ```
 

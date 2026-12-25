@@ -11,9 +11,44 @@ import {
   generatePassword,
   idbGetVault,
   idbSetVault,
+  idbBackupCurrentVault,
   b64encode,
   b64decode,
 } from "./vault-web";
+
+/** Basename-only, control/reserved-name-safe filename for downloads. A
+ *  stored name comes from an imported vault and must never steer the
+ *  save dialog to another directory or a dangerous name. */
+export function safeDownloadName(name: string): string {
+  let base = (name || "file").split(/[\\/]/).pop() ?? "file";
+  base = base.replace(/[\u0000-\u001f\u007f<>:"|?*]/g, "_");
+  base = base.replace(/^\.+/, "").replace(/[. ]+$/, "").trim();
+  if (!base) base = "file";
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(base)) {
+    base = `_${base}`;
+  }
+  return base.slice(0, 200);
+}
+
+/** Notify other tabs that the vault changed so they lock instead of
+ *  overwriting newer state with a stale whole-vault serialize. */
+const vaultChannel =
+  typeof BroadcastChannel !== "undefined"
+    ? new BroadcastChannel("myvault-vault-changed")
+    : null;
+export function onVaultChangedElsewhere(cb: () => void): () => void {
+  if (!vaultChannel) return () => {};
+  const handler = () => cb();
+  vaultChannel.addEventListener("message", handler);
+  return () => vaultChannel.removeEventListener("message", handler);
+}
+function broadcastVaultChanged() {
+  try {
+    vaultChannel?.postMessage("changed");
+  } catch {
+    /* best effort */
+  }
+}
 
 function checkFileSize(data: Uint8Array) {
   if (data.length > MAX_FILE_BYTES) {
@@ -95,7 +130,7 @@ class TauriBackend implements VaultBackend {
   }
   async downloadFile(item: FileItem) {
     const { save } = await import("@tauri-apps/plugin-dialog");
-    const dest = await save({ defaultPath: item.name });
+    const dest = await save({ defaultPath: safeDownloadName(item.name) });
     // Plaintext is written by Rust only to this user-chosen path.
     if (dest) await this.invoke("download_file", { id: item.id, dest });
   }
@@ -126,6 +161,7 @@ class WebBackend implements VaultBackend {
   private async persist() {
     if (!this.vault) throw new Error("Vault is locked.");
     await idbSetVault(this.vault.serialize());
+    broadcastVaultChanged();
   }
   private requireVault(): WebVault {
     if (!this.vault) throw new Error("Vault is locked.");
@@ -138,6 +174,13 @@ class WebBackend implements VaultBackend {
     const { vault, recovery } = await WebVault.create(password);
     this.vault = vault;
     await this.persist();
+    // Ask the browser not to evict the encrypted vault under storage
+    // pressure (best effort; export backups remain essential).
+    try {
+      await navigator.storage?.persist?.();
+    } catch {
+      /* ignore */
+    }
     return recovery;
   }
   async unlock(password: string) {
@@ -194,14 +237,20 @@ class WebBackend implements VaultBackend {
       input.accept = ".json,application/json";
       input.onchange = async () => {
         const file = input.files?.[0];
+        if (file && file.size > 2 * 1024 * 1024 * 1024) {
+          resolve(null);
+          throw new Error("imported file is too large");
+        }
         resolve(file ? await file.text() : null);
       };
       input.click();
     });
     if (!text) return;
     parseVaultFile(text); // validate before replacing
+    await idbBackupCurrentVault(); // keep pre-import vault recoverable
     await this.lock();
     await idbSetVault(text);
+    broadcastVaultChanged();
   }
   async uploadFile(meta: FileUploadMeta, data: Uint8Array) {
     checkFileSize(data);
@@ -221,13 +270,11 @@ class WebBackend implements VaultBackend {
   async downloadFile(item: FileItem) {
     const data = this.requireVault().getFileData(item.id);
     const url = URL.createObjectURL(
-      new Blob([data as BlobPart], {
-        type: item.mime || "application/octet-stream",
-      }),
+      new Blob([data as BlobPart], { type: "application/octet-stream" }),
     );
     const a = document.createElement("a");
     a.href = url;
-    a.download = item.name;
+    a.download = safeDownloadName(item.name);
     a.click();
     // Give the browser a moment to start the download before revoking,
     // which matters for large blobs.
@@ -237,18 +284,28 @@ class WebBackend implements VaultBackend {
     await navigator.clipboard.writeText(text);
   }
   async clearClipboardIfMatches(text: string) {
-    try {
-      if ((await navigator.clipboard.readText()) === text) {
-        await navigator.clipboard.writeText("");
-      }
-    } catch {
-      // Reading the clipboard may be denied; best effort only.
+    const attempt = async (): Promise<boolean> => {
       try {
-        await navigator.clipboard.writeText("");
+        if ((await navigator.clipboard.readText()) === text) {
+          await navigator.clipboard.writeText("");
+        }
+        return true; // cleared, or clipboard no longer holds the secret
       } catch {
-        /* ignore */
+        return false; // denied/backgrounded: retry when focus returns
       }
-    }
+    };
+    if (await attempt()) return;
+    // Never blind-clear: that would erase whatever the user copied since.
+    const retry = () => {
+      void attempt().then((done) => {
+        if (done) {
+          window.removeEventListener("focus", retry);
+          document.removeEventListener("visibilitychange", retry);
+        }
+      });
+    };
+    window.addEventListener("focus", retry);
+    document.addEventListener("visibilitychange", retry);
   }
 }
 

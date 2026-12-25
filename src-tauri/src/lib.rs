@@ -6,7 +6,14 @@ use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 use vault_core::{
     b64_decode, b64_encode, generate_password, FileMeta, Item, UnlockedVault, VaultFile,
+    MAX_FILE_BYTES,
 };
+
+/// Encoded-length ceiling for a 100 MiB file, checked before decoding so
+/// a hostile IPC payload cannot force a huge allocation first.
+const MAX_B64_LEN: usize = (MAX_FILE_BYTES + 2) / 3 * 4 + 4;
+/// Imported vault files larger than this are refused before reading.
+const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 struct Session {
     vault: UnlockedVault,
@@ -23,17 +30,52 @@ fn vault_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("vault.evault.json"))
 }
 
-/// Atomic write: temp file in same directory, then rename.
+/// Atomic write: unpredictable temp file in the same directory, created
+/// exclusively (never following a pre-planted symlink) with restrictive
+/// permissions from the start, fsynced, then renamed over the target.
 fn write_atomic(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut attempt = 0;
+    let (tmp, mut file) = loop {
+        attempt += 1;
+        if attempt > 16 {
+            return Err("could not create a temporary file".into());
+        }
+        let candidate = dir.join(format!(".myvault-tmp-{}", uuid::Uuid::new_v4()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let result = (|| -> Result<(), String> {
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            if let Ok(dir_file) = fs::File::open(&dir) {
+                let _ = dir_file.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(())
+    result
 }
 
 fn persist(app: &AppHandle, vault: &UnlockedVault) -> Result<(), String> {
@@ -136,6 +178,9 @@ fn upload_file(
     meta: FileMeta,
     data_b64: String,
 ) -> Result<Vec<Item>, String> {
+    if data_b64.len() > MAX_B64_LEN {
+        return Err("file exceeds maximum size of 100 MB".into());
+    }
     let data = b64_decode(&data_b64).map_err(|e| e.to_string())?;
     let mut guard = state.session.lock().unwrap();
     let session = guard.as_mut().ok_or("Vault is locked.")?;
@@ -157,6 +202,9 @@ fn replace_file(
     mime: String,
     data_b64: String,
 ) -> Result<Vec<Item>, String> {
+    if data_b64.len() > MAX_B64_LEN {
+        return Err("file exceeds maximum size of 100 MB".into());
+    }
     let data = b64_decode(&data_b64).map_err(|e| e.to_string())?;
     let mut guard = state.session.lock().unwrap();
     let session = guard.as_mut().ok_or("Vault is locked.")?;
@@ -187,7 +235,7 @@ fn download_file(state: State<AppState>, id: Uuid, dest: String) -> Result<(), S
         let session = guard.as_ref().ok_or("Vault is locked.")?;
         session.vault.file_data(id).map_err(|e| e.to_string())?
     };
-    fs::write(&dest, &*data).map_err(|e| e.to_string())
+    write_atomic(&PathBuf::from(dest), &data)
 }
 
 #[tauri::command]
@@ -213,7 +261,10 @@ fn generate(length: usize, symbols: bool) -> String {
 
 /// Copy the (already encrypted) vault file to a user-chosen backup path.
 #[tauri::command]
-fn export_backup(app: AppHandle, dest: String) -> Result<(), String> {
+fn export_backup(app: AppHandle, state: State<AppState>, dest: String) -> Result<(), String> {
+    if state.session.lock().unwrap().is_none() {
+        return Err("Vault is locked.".into());
+    }
     let src = vault_path(&app)?;
     let bytes = fs::read(&src).map_err(|e| e.to_string())?;
     // Validate before exporting so we never hand back a corrupt backup.
@@ -226,10 +277,26 @@ fn export_backup(app: AppHandle, dest: String) -> Result<(), String> {
 /// requires its master password / recovery key.
 #[tauri::command]
 fn import_backup(app: AppHandle, state: State<AppState>, src: String) -> Result<(), String> {
+    // Hold the session lock for the whole replace so an in-flight
+    // autosave cannot persist the old vault over the imported one.
+    let mut guard = state.session.lock().unwrap();
+    let meta = fs::metadata(&src).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_IMPORT_BYTES {
+        return Err("imported file is too large".into());
+    }
     let bytes = fs::read(&src).map_err(|e| e.to_string())?;
     VaultFile::from_bytes(&bytes).map_err(|e| e.to_string())?;
-    write_atomic(&vault_path(&app)?, &bytes)?;
-    *state.session.lock().unwrap() = None;
+    let dest = vault_path(&app)?;
+    // Keep the previous vault next to the new one so a bad import is
+    // recoverable instead of destructive.
+    if dest.exists() {
+        let previous = dest.with_extension("previous.evault.json");
+        if let Ok(old) = fs::read(&dest) {
+            let _ = write_atomic(&previous, &old);
+        }
+    }
+    write_atomic(&dest, &bytes)?;
+    *guard = None;
     Ok(())
 }
 

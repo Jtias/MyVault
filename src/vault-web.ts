@@ -156,21 +156,71 @@ export function decodeRecoveryKey(text: string): Uint8Array {
   return new Uint8Array(out);
 }
 
+const MAX_RECORDS = 100_000;
+const MAX_RECORD_CIPHERTEXT_B64 = Math.floor((32 * 1024 * 1024) / 3) * 4 + 4;
+const MAX_BLOB_CIPHERTEXT_B64 =
+  Math.floor((MAX_FILE_BYTES + 16) / 3) * 4 + 4;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function parseVaultFile(text: string): VaultFile {
   const f = JSON.parse(text) as VaultFile;
   if (
+    !f || typeof f !== "object" ||
     f.magic !== MAGIC ||
     (f.version !== 1 && f.version !== VERSION) ||
-    f.kdf?.algorithm !== "argon2id"
+    f.kdf?.algorithm !== "argon2id" ||
+    !Array.isArray(f.records) ||
+    (f.blobs !== undefined && !Array.isArray(f.blobs))
   ) {
     throw new Error("invalid vault file");
   }
+  // Ceilings are a small multiple of production (64 MiB, t=3, p=1) so a
+  // hostile file cannot memory/CPU-DoS the unlock attempt.
   if (
-    !(f.kdf.m_cost_kib >= 8192 && f.kdf.m_cost_kib <= 1048576) ||
-    !(f.kdf.t_cost >= 1 && f.kdf.t_cost <= 10) ||
-    !(f.kdf.p_cost >= 1 && f.kdf.p_cost <= 8)
+    !(f.kdf.m_cost_kib >= 8192 && f.kdf.m_cost_kib <= 262144) ||
+    !(f.kdf.t_cost >= 1 && f.kdf.t_cost <= 6) ||
+    !(f.kdf.p_cost >= 1 && f.kdf.p_cost <= 8) ||
+    f.kdf.m_cost_kib * f.kdf.t_cost > 786432
   ) {
     throw new Error("invalid vault file: kdf parameters out of range");
+  }
+  const bad = () => new Error("invalid vault file");
+  const b64Len = (s: unknown): number => {
+    if (typeof s !== "string") throw bad();
+    try {
+      return b64decode(s).length;
+    } catch {
+      throw bad();
+    }
+  };
+  if (b64Len(f.kdf.salt_b64) !== 16) throw bad();
+  for (const wrapped of [f.wrapped_key_password, f.wrapped_key_recovery]) {
+    if (!wrapped || b64Len(wrapped.nonce_b64) !== 24) throw bad();
+    if (b64Len(wrapped.ciphertext_b64) !== 48) throw bad();
+  }
+  if (f.records.length > MAX_RECORDS || (f.blobs?.length ?? 0) > MAX_RECORDS) {
+    throw bad();
+  }
+  const recordIds = new Set<string>();
+  for (const r of f.records) {
+    if (!r || !UUID_RE.test(r.id ?? "") || recordIds.has(r.id)) throw bad();
+    recordIds.add(r.id);
+    if (
+      typeof r.nonce_b64 !== "string" ||
+      typeof r.ciphertext_b64 !== "string" ||
+      r.ciphertext_b64.length > MAX_RECORD_CIPHERTEXT_B64
+    ) throw bad();
+  }
+  const blobIds = new Set<string>();
+  for (const b of f.blobs ?? []) {
+    if (!b || !UUID_RE.test(b.id ?? "") || blobIds.has(b.id)) throw bad();
+    blobIds.add(b.id);
+    if (
+      typeof b.nonce_b64 !== "string" ||
+      typeof b.ciphertext_b64 !== "string" ||
+      b.ciphertext_b64.length > MAX_BLOB_CIPHERTEXT_B64
+    ) throw bad();
   }
   return f;
 }
@@ -251,14 +301,18 @@ export class WebVault {
   }
 
   static async create(password: string): Promise<{ vault: WebVault; recovery: string }> {
-    if (!password) throw new Error("password must not be empty");
+    if ([...password].length < 10)
+      throw new Error("password must be at least 10 characters");
     const vaultKey = randomBytes(32);
     const recoveryBytes = randomBytes(32);
     const kdf = productionKdf();
     const pwKey = await derivePasswordKey(password, kdf);
     const wrappedPassword = encrypt(pwKey, AAD_PASSWORD, vaultKey);
+    pwKey.fill(0);
     const recKey = await deriveRecoveryKey(recoveryBytes);
     const wrappedRecovery = encrypt(recKey, AAD_RECOVERY, vaultKey);
+    recKey.fill(0);
+    recoveryBytes.fill(0);
     return {
       vault: new WebVault(vaultKey, kdf, wrappedPassword, wrappedRecovery, []),
       recovery: encodeRecoveryKey(recoveryBytes),
@@ -272,16 +326,30 @@ export class WebVault {
       vaultKey = decrypt(pwKey, AAD_PASSWORD, file.wrapped_key_password);
     } catch {
       throw new Error("wrong password or recovery key");
+    } finally {
+      pwKey.fill(0);
+    }
+    if (vaultKey.length !== 32) {
+      vaultKey.fill(0);
+      throw new Error("wrong password or recovery key");
     }
     return WebVault.fromKey(file, vaultKey);
   }
 
   static async unlockRecovery(file: VaultFile, recoveryText: string): Promise<WebVault> {
-    const recKey = await deriveRecoveryKey(decodeRecoveryKey(recoveryText));
+    const recoveryBytes = decodeRecoveryKey(recoveryText);
+    const recKey = await deriveRecoveryKey(recoveryBytes);
+    recoveryBytes.fill(0);
     let vaultKey: Uint8Array;
     try {
       vaultKey = decrypt(recKey, AAD_RECOVERY, file.wrapped_key_recovery);
     } catch {
+      throw new Error("wrong password or recovery key");
+    } finally {
+      recKey.fill(0);
+    }
+    if (vaultKey.length !== 32) {
+      vaultKey.fill(0);
       throw new Error("wrong password or recovery key");
     }
     return WebVault.fromKey(file, vaultKey);
@@ -301,6 +369,16 @@ export class WebVault {
         throw new Error("vault data failed authentication (tampered or corrupted)");
       }
       items.push(normalizeItem(item));
+    }
+    // Every blob must belong to exactly one File item and vice versa.
+    const fileIds = new Set(
+      items.filter((i) => i.kind === "file").map((i) => i.id),
+    );
+    if (
+      fileIds.size !== (file.blobs?.length ?? 0) ||
+      (file.blobs ?? []).some((b) => !fileIds.has(b.id))
+    ) {
+      throw new Error("invalid vault file: file blob mismatch");
     }
     // Ciphertexts only; blobs are decrypted on demand, never at unlock.
     const blobs = new Map((file.blobs ?? []).map((b) => [b.id, b]));
@@ -439,32 +517,52 @@ export class WebVault {
   /** Decrypt and return a file's bytes — the only place blob plaintext
    *  is produced. */
   getFileData(id: string): Uint8Array {
-    const item = this.items.find((x) => x.kind === "file" && x.id === id);
+    const item = this.items.find(
+      (x): x is FileItem => x.kind === "file" && x.id === id,
+    );
     if (!item) throw new Error("item not found");
     const blob = this.blobs.get(id);
     if (!blob) throw new Error("invalid vault file: missing file blob");
+    let data: Uint8Array;
     try {
-      return decrypt(this.vaultKey, blobAad(id), blob);
+      data = decrypt(this.vaultKey, blobAad(id), blob);
     } catch {
       throw new Error("vault data failed authentication (tampered or corrupted)");
     }
+    if (data.length > MAX_FILE_BYTES || data.length !== item.size) {
+      throw new Error("invalid vault file: file size mismatch");
+    }
+    return data;
   }
 
   async changePassword(current: string, next: string): Promise<void> {
-    if (!next) throw new Error("password must not be empty");
+    if ([...next].length < 10)
+      throw new Error("password must be at least 10 characters");
     const curKey = await derivePasswordKey(current, this.kdf);
     let unwrapped: Uint8Array;
     try {
       unwrapped = decrypt(curKey, AAD_PASSWORD, this.wrappedPassword);
     } catch {
       throw new Error("wrong password or recovery key");
+    } finally {
+      curKey.fill(0);
     }
-    if (!unwrapped.every((b, i) => b === this.vaultKey[i])) {
+    const matches =
+      unwrapped.length === this.vaultKey.length &&
+      unwrapped.every((b, i) => b === this.vaultKey[i]);
+    unwrapped.fill(0);
+    if (!matches) {
       throw new Error("wrong password or recovery key");
     }
-    this.kdf = { ...this.kdf, salt_b64: b64encode(randomBytes(16)) };
+    // Upgrade weak imported parameters to production; never downgrade.
+    const meetsProduction =
+      this.kdf.m_cost_kib >= 65536 && this.kdf.t_cost >= 3;
+    this.kdf = meetsProduction
+      ? { ...this.kdf, salt_b64: b64encode(randomBytes(16)) }
+      : productionKdf();
     const newKey = await derivePasswordKey(next, this.kdf);
     this.wrappedPassword = encrypt(newKey, AAD_PASSWORD, this.vaultKey);
+    newKey.fill(0);
   }
 
   wipe() {
@@ -506,9 +604,11 @@ function openDb(): Promise<IDBDatabase> {
 export async function idbGetVault(): Promise<string | null> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
-    const req = db.transaction(STORE).objectStore(STORE).get(KEY);
+    const tx = db.transaction(STORE);
+    const req = tx.objectStore(STORE).get(KEY);
     req.onsuccess = () => resolve((req.result as string) ?? null);
     req.onerror = () => reject(req.error);
+    tx.onabort = () => reject(tx.error ?? new Error("storage aborted"));
   });
 }
 
@@ -519,5 +619,22 @@ export async function idbSetVault(text: string): Promise<void> {
     tx.objectStore(STORE).put(text, KEY);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error("storage aborted"));
+  });
+}
+
+const PREVIOUS_KEY = "vault-file-previous";
+
+/** Keep the pre-import vault so a destructive import is recoverable. */
+export async function idbBackupCurrentVault(): Promise<void> {
+  const current = await idbGetVault();
+  if (!current) return;
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).put(current, PREVIOUS_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error("storage aborted"));
   });
 }

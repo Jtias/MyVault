@@ -49,15 +49,66 @@ async function sanitize(html: string): Promise<string> {
         data.keepAttr = false;
       }
     });
+    DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+      if (node.tagName === "A") {
+        // Preview links open externally, never navigate the unlocked app.
+        node.setAttribute("target", "_blank");
+        node.setAttribute("rel", "noopener noreferrer nofollow");
+      }
+      if (node.tagName === "INPUT") {
+        // Only disabled checkboxes (task lists); never editable fields.
+        node.setAttribute("type", "checkbox");
+        node.setAttribute("disabled", "");
+      }
+    });
   }
   return DOMPurify.sanitize(html, {
     ALLOWED_TAGS,
     ALLOWED_ATTR,
     ALLOWED_URI_REGEXP: ALLOWED_URI,
+    ADD_URI_SAFE_ATTR: ["colspan", "rowspan", "type"],
     FORBID_TAGS: ["style", "script", "iframe", "form", "object", "embed", "link", "meta"],
     FORBID_ATTR: ["style", "onerror", "onclick", "onload"],
   });
 }
+
+/** Reject zip bombs before mammoth/read-excel inflate anything: scan the
+ *  central directory for entry count and total uncompressed size. */
+function assertZipWithinLimits(data: Uint8Array): void {
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  // Find End Of Central Directory record (signature PK\x05\x06).
+  let eocd = -1;
+  for (let i = data.length - 22; i >= Math.max(0, data.length - 22 - 65536); i--) {
+    if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error("This file is not a valid Office document.");
+  const entries = view.getUint16(eocd + 10, true);
+  const cdSize = view.getUint32(eocd + 12, true);
+  const cdOffset = view.getUint32(eocd + 16, true);
+  if (entries > 2000 || cdOffset + cdSize > data.length) {
+    throw new Error("This document has too many parts to preview safely.");
+  }
+  let totalUncompressed = 0;
+  let pos = cdOffset;
+  for (let n = 0; n < entries; n++) {
+    if (pos + 46 > data.length || view.getUint32(pos, true) !== 0x02014b50) {
+      throw new Error("This file is not a valid Office document.");
+    }
+    totalUncompressed += view.getUint32(pos + 24, true);
+    if (totalUncompressed > 100 * 1024 * 1024) {
+      throw new Error("This document expands too large to preview safely.");
+    }
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+  if (totalUncompressed > Math.max(data.length * 100, 10 * 1024 * 1024)) {
+    throw new Error("This document expands too large to preview safely.");
+  }
+}
+
+const MAX_PREVIEW_HTML_CHARS = 5_000_000;
 
 function decodeText(data: Uint8Array): string {
   const text = new TextDecoder("utf-8", { fatal: false }).decode(data);
@@ -75,7 +126,7 @@ function truncateText(text: string): { text: string; truncated: boolean } {
 }
 
 /** Minimal RFC-4180-style CSV/TSV parser with delimiter sniffing. */
-export function parseCsv(text: string): string[][] {
+export function parseCsv(text: string, maxRows = 100_000): string[][] {
   const firstLine = text.slice(0, text.indexOf("\n") === -1 ? text.length : text.indexOf("\n"));
   const counts = [",", "\t", ";"].map(
     (d) => [d, firstLine.split(d).length - 1] as const,
@@ -110,6 +161,7 @@ export function parseCsv(text: string): string[][] {
       cell = "";
       rows.push(row);
       row = [];
+      if (rows.length >= maxRows) break;
     } else {
       cell += ch;
     }
@@ -149,6 +201,20 @@ async function renderPreview(
   item: FileItem,
   data: Uint8Array,
 ): Promise<Result> {
+  // Caps apply to actual decrypted bytes, not stored metadata.
+  if (
+    (kind === "docx" || kind === "xlsx") &&
+    data.length > PREVIEW_CAPS.officeBytes
+  ) {
+    throw new Error("This file is too large to preview in the app.");
+  }
+  if (
+    (kind === "csv" || kind === "markdown" || kind === "text") &&
+    data.length > PREVIEW_CAPS.textBytes
+  ) {
+    throw new Error("This file is too large to preview in the app.");
+  }
+  if (kind === "docx" || kind === "xlsx") assertZipWithinLimits(data);
   // Fresh ArrayBuffer copy: parsers may detach/transfer the buffer.
   const buffer = data.slice().buffer as ArrayBuffer;
 
@@ -159,6 +225,9 @@ async function renderPreview(
         { arrayBuffer: buffer },
         { externalFileAccess: false },
       );
+      if (value.length > MAX_PREVIEW_HTML_CHARS) {
+        throw new Error("This document is too large to preview safely.");
+      }
       const html = await sanitize(value);
       if (!html.trim()) throw new Error("No readable content found in this document.");
       const warnings = messages.filter((m) => m.type === "warning").length;
@@ -182,7 +251,7 @@ async function renderPreview(
       };
     }
     case "csv": {
-      const rows = parseCsv(decodeText(data));
+      const rows = parseCsv(decodeText(data), PREVIEW_CAPS.tableRows + 1);
       if (!rows.length) throw new Error("No rows found in this file.");
       return { type: "sheets", sheets: [capSheet(item.name, rows)] };
     }

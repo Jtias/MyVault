@@ -44,6 +44,14 @@ pub const MAGIC: &str = "EVAULT";
 pub const FORMAT_VERSION: u32 = 2;
 /// Maximum size of a single stored file (100 MiB).
 pub const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
+/// Minimum master-password length, enforced in the core (not only UI).
+pub const MIN_PASSWORD_LEN: usize = 10;
+/// Hostile-file bounds: a crafted vault must not exhaust memory/CPU on
+/// import or unlock.
+pub const MAX_RECORDS: usize = 100_000;
+pub const MAX_BLOBS: usize = 100_000;
+/// Per-record ciphertext cap (notes/secrets are JSON documents).
+pub const MAX_RECORD_CIPHERTEXT_BYTES: usize = 32 * 1024 * 1024;
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 const SALT_LEN: usize = 16;
@@ -96,6 +104,10 @@ impl KdfParams {
             p_cost,
             salt_b64: B64.encode(salt),
         }
+    }
+    /// True when parameters are at least the current production strength.
+    fn meets_production(&self) -> bool {
+        self.m_cost_kib >= 65_536 && self.t_cost >= 3 && self.p_cost >= 1
     }
     fn fresh_salt(&self) -> Self {
         Self::with_costs(self.m_cost_kib, self.t_cost, self.p_cost)
@@ -158,14 +170,58 @@ impl VaultFile {
             return Err(VaultError::InvalidFormat("unsupported kdf".into()));
         }
         // Sanity bounds so a hostile file cannot make unlock allocate
-        // unbounded memory / spin forever.
-        if !(8_192..=1_048_576).contains(&f.kdf.m_cost_kib)
-            || !(1..=10).contains(&f.kdf.t_cost)
+        // unbounded memory / spin forever. Ceilings are a small multiple
+        // of production parameters (64 MiB, t=3, p=1).
+        if !(8_192..=262_144).contains(&f.kdf.m_cost_kib)
+            || !(1..=6).contains(&f.kdf.t_cost)
             || !(1..=8).contains(&f.kdf.p_cost)
+            || (f.kdf.m_cost_kib as u64) * (f.kdf.t_cost as u64) > 786_432
         {
             return Err(VaultError::InvalidFormat(
                 "kdf parameters out of range".into(),
             ));
+        }
+        // Structural validation before any Argon2 work: exact salt/nonce/
+        // wrapped-key lengths, bounded counts and ciphertext sizes, and
+        // unique record/blob ids.
+        let bad = |msg: &str| VaultError::InvalidFormat(msg.into());
+        let salt = B64.decode(&f.kdf.salt_b64).map_err(|_| bad("bad salt"))?;
+        if salt.len() != SALT_LEN {
+            return Err(bad("bad salt length"));
+        }
+        for wrapped in [&f.wrapped_key_password, &f.wrapped_key_recovery] {
+            let nonce = B64
+                .decode(&wrapped.nonce_b64)
+                .map_err(|_| bad("bad nonce"))?;
+            let ct = B64
+                .decode(&wrapped.ciphertext_b64)
+                .map_err(|_| bad("bad wrapped key"))?;
+            // 32-byte vault key + 16-byte Poly1305 tag.
+            if nonce.len() != NONCE_LEN || ct.len() != KEY_LEN + 16 {
+                return Err(bad("bad wrapped key length"));
+            }
+        }
+        if f.records.len() > MAX_RECORDS || f.blobs.len() > MAX_BLOBS {
+            return Err(bad("too many records"));
+        }
+        let mut record_ids = std::collections::HashSet::new();
+        for record in &f.records {
+            if !record_ids.insert(record.id) {
+                return Err(bad("duplicate record id"));
+            }
+            // Base64 length bound checked without decoding huge strings.
+            if record.ciphertext_b64.len() > MAX_RECORD_CIPHERTEXT_BYTES / 3 * 4 + 4 {
+                return Err(bad("record too large"));
+            }
+        }
+        let mut blob_ids = std::collections::HashSet::new();
+        for blob in &f.blobs {
+            if !blob_ids.insert(blob.id) {
+                return Err(bad("duplicate blob id"));
+            }
+            if blob.ciphertext_b64.len() > (MAX_FILE_BYTES + 16) / 3 * 4 + 4 {
+                return Err(bad("file blob too large"));
+            }
         }
         Ok(f)
     }
@@ -490,8 +546,10 @@ impl UnlockedVault {
     }
 
     pub fn create_with_params(password: &str, kdf: KdfParams) -> Result<(Self, VaultFile, String)> {
-        if password.is_empty() {
-            return Err(VaultError::Crypto("password must not be empty".into()));
+        if password.chars().count() < MIN_PASSWORD_LEN {
+            return Err(VaultError::Crypto(
+                "password must be at least 10 characters".into(),
+            ));
         }
         let mut vault_key = Zeroizing::new([0u8; KEY_LEN]);
         OsRng.fill_bytes(vault_key.as_mut());
@@ -544,6 +602,20 @@ impl UnlockedVault {
                 return Err(VaultError::Tampered);
             }
             items.push(item);
+        }
+        // Every blob must belong to exactly one File item and vice versa;
+        // orphan/oversized blobs are rejected instead of preserved forever.
+        {
+            let file_ids: std::collections::HashSet<Uuid> = items
+                .iter()
+                .filter(|i| matches!(i, Item::File { .. }))
+                .map(|i| i.id())
+                .collect();
+            if file_ids.len() != file.blobs.len()
+                || file.blobs.iter().any(|b| !file_ids.contains(&b.id))
+            {
+                return Err(VaultError::InvalidFormat("file blob mismatch".into()));
+            }
         }
         Ok(Self {
             vault_key,
@@ -759,19 +831,29 @@ impl UnlockedVault {
             .iter()
             .find(|b| b.id == id)
             .ok_or_else(|| VaultError::InvalidFormat("missing file blob".into()))?;
-        decrypt(
+        let declared = self.items.iter().find_map(|i| match i {
+            Item::File { id: fid, size, .. } if *fid == id => Some(*size),
+            _ => None,
+        });
+        let data = decrypt(
             &self.vault_key,
             &blob_aad(id),
             &blob.nonce_b64,
             &blob.ciphertext_b64,
-        )
+        )?;
+        if data.len() > MAX_FILE_BYTES || declared.map(|s| s as usize) != Some(data.len()) {
+            return Err(VaultError::InvalidFormat("file size mismatch".into()));
+        }
+        Ok(data)
     }
 
     /// Re-wrap the vault key under a new master password (fresh salt).
     /// Item records and the recovery wrap are untouched.
     pub fn change_password(&mut self, current: &str, new: &str) -> Result<()> {
-        if new.is_empty() {
-            return Err(VaultError::Crypto("password must not be empty".into()));
+        if new.chars().count() < MIN_PASSWORD_LEN {
+            return Err(VaultError::Crypto(
+                "password must be at least 10 characters".into(),
+            ));
         }
         // Verify the current password actually unwraps this vault key.
         let cur_key = derive_password_key(current, &self.kdf)?;
@@ -779,7 +861,13 @@ impl UnlockedVault {
         if unwrapped.as_ref() != self.vault_key.as_ref() {
             return Err(VaultError::WrongCredential);
         }
-        let new_kdf = self.kdf.fresh_salt();
+        // Upgrade weak imported parameters to production strength; never
+        // downgrade stronger-than-production parameters.
+        let new_kdf = if self.kdf.meets_production() {
+            self.kdf.fresh_salt()
+        } else {
+            KdfParams::production()
+        };
         let new_key = derive_password_key(new, &new_kdf)?;
         self.wrapped_key_password = wrap_vault_key(&new_key, AAD_PASSWORD_WRAP, &self.vault_key)?;
         self.kdf = new_kdf;
@@ -1333,5 +1421,49 @@ mod tests {
         file.kdf.m_cost_kib = 999_999_999;
         let bytes = file.to_bytes().unwrap();
         assert!(VaultFile::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn duplicate_and_orphan_rejected() {
+        let (mut vault, _f, _r) = make();
+        vault.upsert(note("A"));
+        let mut file = vault.serialize().unwrap();
+        file.records.push(file.records[0].clone());
+        let bytes = file.to_bytes().unwrap();
+        assert!(VaultFile::from_bytes(&bytes).is_err());
+
+        let (mut vault2, _f2, _r2) = make();
+        vault2.upsert(note("B"));
+        let mut file2 = vault2.serialize().unwrap();
+        file2.blobs.push(Blob {
+            id: Uuid::new_v4(),
+            nonce_b64: B64.encode([0u8; NONCE_LEN]),
+            ciphertext_b64: B64.encode([0u8; 32]),
+        });
+        assert!(
+            UnlockedVault::unlock_with_password(&file2, "correct horse battery staple").is_err()
+        );
+    }
+
+    #[test]
+    fn short_password_rejected_in_core() {
+        assert!(UnlockedVault::create_with_params("short", KdfParams::test()).is_err());
+        let (mut vault, _f, _r) = make();
+        assert!(vault
+            .change_password("correct horse battery staple", "short")
+            .is_err());
+    }
+
+    #[test]
+    fn weak_kdf_upgraded_on_password_change() {
+        // make() uses test params (8 MiB, t=1) — below production.
+        let (mut vault, _f, _r) = make();
+        vault
+            .change_password("correct horse battery staple", "a brand new password")
+            .unwrap();
+        let file = vault.serialize().unwrap();
+        assert_eq!(file.kdf.m_cost_kib, 65_536);
+        assert_eq!(file.kdf.t_cost, 3);
+        assert!(UnlockedVault::unlock_with_password(&file, "a brand new password").is_ok());
     }
 }

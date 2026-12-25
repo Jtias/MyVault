@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { backend } from "./backend";
+import { backend, onVaultChangedElsewhere } from "./backend";
 import type { FileItem, Item, NoteItem, SecretItem } from "./types";
 import RichEditor from "./editor/RichEditor";
 import myVaultLogo from "./assets/myvault-logo.png";
@@ -113,6 +113,22 @@ function mimeIcon(mime: string, name = ""): string {
 }
 
 const isFile = (i: Item): i is FileItem => i.kind === "file";
+
+/** Blob type for previews is decided by preview kind, never by the stored
+ *  MIME (which an imported vault controls). Trusting it let a file named
+ *  x.pdf with mime text/html execute script in the app origin. */
+const SAFE_IMAGE_MIMES = new Set([
+  "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
+  "image/bmp", "image/svg+xml",
+]);
+function safePreviewMime(kind: string, storedMime: string): string {
+  if (kind === "pdf") return "application/pdf";
+  if (kind === "image") {
+    const type = (storedMime || "").toLowerCase().split(";")[0].trim();
+    return SAFE_IMAGE_MIMES.has(type) ? type : "application/octet-stream";
+  }
+  return "application/octet-stream";
+}
 
 /**
  * Optional compression for large inline images: downscale to max 2048px and
@@ -233,6 +249,7 @@ export default function App() {
   const [genLen, setGenLen] = useState(20);
   const [genSymbols, setGenSymbols] = useState(true);
   const [preview, setPreview] = useState<FileItem | null>(null);
+  const [showSecretPassword, setShowSecretPassword] = useState(false);
   const lockTimer = useRef<number | undefined>(undefined);
   const itemsRef = useRef<Item[]>([]);
   itemsRef.current = items;
@@ -250,13 +267,53 @@ export default function App() {
   };
 
   const doLock = useCallback(async () => {
-    await backend.lock();
+    // Clear every piece of plaintext-bearing UI state first; backend lock
+    // in finally so a hang/throw cannot leave the UI unlocked.
     setItems([]);
+    itemsRef.current = [];
     setDraft(null);
+    draftRef.current = null;
     setPreview(null);
     setPassword("");
+    setPassword2("");
+    setRecoveryInput("");
+    setRecoveryToShow("");
+    setSavedRecovery(false);
+    setQuery("");
+    setTagsText("");
+    setCurPw("");
+    setNewPw("");
+    setShowSettings(false);
+    setShowSecretPassword(false);
+    setSaveStatus("");
+    savedSnapshot.current = "";
+    window.clearTimeout(autosaveTimer.current);
     setScreen("unlock");
+    try {
+      await backend.lock();
+    } catch {
+      /* UI is already locked; backend session drop is best effort here */
+    }
   }, []);
+
+  // Another tab changed/imported the vault: lock here rather than let a
+  // stale whole-vault autosave overwrite newer state.
+  useEffect(() => {
+    return onVaultChangedElsewhere(() => {
+      if (screen === "main") void doLock();
+    });
+  }, [screen, doLock]);
+
+  // Lock when the tab/app is hidden (background timers are throttled, so
+  // the 5-minute idle lock alone can run very late).
+  useEffect(() => {
+    if (screen !== "main" || backend.isDesktop) return;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") void doLock();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [screen, doLock]);
 
   // Auto-lock after inactivity while unlocked.
   useEffect(() => {
@@ -298,6 +355,8 @@ export default function App() {
 
   const enterMain = async () => {
     setItems(await backend.listItems());
+    setRecoveryToShow("");
+    setSavedRecovery(false);
     setScreen("main");
   };
 
@@ -323,8 +382,13 @@ export default function App() {
     });
 
   const copyWithTimeout = async (text: string, label: string) => {
-    await backend.copyText(text);
-    flash(`${label} copied. Clipboard clears in 30 seconds.`);
+    try {
+      await backend.copyText(text);
+    } catch {
+      setError("Copy failed — clipboard unavailable.");
+      return;
+    }
+    flash(`${label} copied. Clipboard clear attempted in 30 seconds.`);
     window.setTimeout(() => backend.clearClipboardIfMatches(text), CLIPBOARD_CLEAR_MS);
   };
 
@@ -491,7 +555,9 @@ export default function App() {
     // Copy into a fresh ArrayBuffer-backed view for Blob typing.
     const bytes = new Uint8Array(data);
     return URL.createObjectURL(
-      new Blob([bytes.buffer], { type: item?.mime || "application/octet-stream" }),
+      new Blob([bytes.buffer], {
+        type: safePreviewMime("image", item?.mime ?? ""),
+      }),
     );
   }, []);
 
@@ -620,6 +686,7 @@ export default function App() {
                 Master password
                 <input
                   type="password"
+                  autoComplete={isSetup ? "new-password" : "current-password"}
                   value={password}
                   autoFocus
                   onChange={(e) => setPassword(e.target.value)}
@@ -631,6 +698,7 @@ export default function App() {
                   Confirm master password
                   <input
                     type="password"
+                    autoComplete="new-password"
                     value={password2}
                     onChange={(e) => setPassword2(e.target.value)}
                     onKeyDown={(e) => e.key === "Enter" && create()}
@@ -647,6 +715,8 @@ export default function App() {
                 Recovery key
                 <input
                   value={recoveryInput}
+                  autoComplete="off"
+                  spellCheck={false}
                   autoFocus
                   placeholder="XXXX-XXXX-XXXX-…"
                   onChange={(e) => setRecoveryInput(e.target.value)}
@@ -667,6 +737,12 @@ export default function App() {
             className="link"
             onClick={() =>
               run(async () => {
+                if (
+                  !window.confirm(
+                    "Importing replaces the vault on this device. The previous vault is kept as a local backup copy, but you will need the imported vault's password to open it. Continue?",
+                  )
+                )
+                  return;
                 await backend.importBackup();
                 setScreen((await backend.vaultExists()) ? "unlock" : "setup");
                 flash("Encrypted backup imported. Unlock to continue.");
@@ -812,6 +888,12 @@ export default function App() {
             <button
               onClick={() =>
                 run(async () => {
+                  if (
+                    !window.confirm(
+                      "Importing replaces your current vault on this device. The previous vault is kept as a local backup copy, but you will need the imported vault's password to open it. Continue?",
+                    )
+                  )
+                    return;
                   await backend.importBackup();
                   await doLock();
                   flash("Backup imported. Unlock with its password.");
@@ -824,11 +906,11 @@ export default function App() {
           <h3>Change master password</h3>
           <div className="row">
             <input
-              type="password" placeholder="Current password" value={curPw}
+              type="password" autoComplete="current-password" placeholder="Current password" value={curPw}
               onChange={(e) => setCurPw(e.target.value)}
             />
             <input
-              type="password" placeholder="New password (min 10 chars)" value={newPw}
+              type="password" autoComplete="new-password" placeholder="New password (min 10 chars)" value={newPw}
               onChange={(e) => setNewPw(e.target.value)}
             />
             <button
@@ -848,8 +930,9 @@ export default function App() {
             </button>
           </div>
           <p className="muted small">
-            Auto-lock after 5 minutes idle. Copied passwords clear from the
-            clipboard after 30 seconds. Files up to 100 MB each, encrypted
+            Auto-lock after 5 minutes idle or when the app is hidden. Copied
+            passwords are cleared from the clipboard after 30 seconds when
+            the browser/OS allows it. Files up to 100 MB each, encrypted
             like everything else.
           </p>
         </section>
@@ -859,6 +942,7 @@ export default function App() {
       <div className="toolbar">
         <input
           className="search"
+          autoComplete="off" spellCheck={false}
           placeholder="Search titles, tags, notes, usernames, file names…"
           value={query} onChange={(e) => setQuery(e.target.value)}
         />
@@ -992,6 +1076,7 @@ export default function App() {
                 <label>
                   Username
                   <input
+                    autoComplete="off" spellCheck={false}
                     value={draft.username}
                     onChange={(e) => setDraft({ ...draft, username: e.target.value })}
                   />
@@ -999,10 +1084,18 @@ export default function App() {
                 <label>
                   Password
                   <input
+                    type={showSecretPassword ? "text" : "password"}
+                    autoComplete="off"
+                    spellCheck={false}
                     value={draft.password}
                     onChange={(e) => setDraft({ ...draft, password: e.target.value })}
                   />
                 </label>
+                <div className="row">
+                  <button onClick={() => setShowSecretPassword(!showSecretPassword)}>
+                    {showSecretPassword ? "Hide password" : "Show password"}
+                  </button>
+                </div>
                 <div className="row">
                   <button
                     onClick={() => copyWithTimeout(draft.username, "Username")}
@@ -1245,10 +1338,22 @@ function PreviewModal({
       .getFileData(item.id)
       .then((bytes) => {
         if (cancelled) return;
+        // Caps use actual decrypted size, not attacker-controlled metadata.
+        if (previewTooLarge(kind, bytes.length)) {
+          setError("This file is too large to preview in the app.");
+          return;
+        }
+        if (kind === "pdf") {
+          const head = new TextDecoder().decode(bytes.slice(0, 5));
+          if (head !== "%PDF-") {
+            setError("This file is not a valid PDF, so it will not be previewed.");
+            return;
+          }
+        }
         if (kind === "image" || kind === "pdf") {
           const copy = new Uint8Array(bytes);
           objectUrl = URL.createObjectURL(
-            new Blob([copy.buffer], { type: item.mime }),
+            new Blob([copy.buffer], { type: safePreviewMime(kind, item.mime) }),
           );
           if (cancelled) URL.revokeObjectURL(objectUrl);
           else setUrl(objectUrl);
@@ -1316,7 +1421,12 @@ function PreviewModal({
           <img className="preview-image" src={url} alt={item.name} />
         )}
         {url && kind === "pdf" && (
-          <iframe className="preview-pdf" src={url} title={item.name} />
+          <iframe
+            className="preview-pdf"
+            src={url}
+            title={item.name}
+            referrerPolicy="no-referrer"
+          />
         )}
         {data && isDocument && (
           <Suspense fallback={<p className="muted">Loading preview…</p>}>

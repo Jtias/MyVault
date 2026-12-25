@@ -6,3 +6,38 @@ src-tauri/gen/
 *.evault.json
 vault-backup*.json
 .DS_Store
+
+# Secrets / credentials — never commit
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+*.keystore
+*.jks
+id_rsa*
+id_ed25519*
+credentials*.json
+*recovery-key*
+# Vault data under any name
+*.evault
+*vault*.json
+*backup*.json
+*.bak
+*.backup
+# Local/build noise and installers
+.vite/
+coverage/
+*.log
+npm-debug.log*
+Thumbs.db
+.idea/
+.vscode/
+*.dmg
+*.msi
+*.AppImage
+*.exe

@@ -10,6 +10,11 @@ if (!isTauri && "serviceWorker" in navigator) {
   window.addEventListener("load", () => {
     navigator.serviceWorker
       .register(`${import.meta.env.BASE_URL}sw.js`)
+      .then((registration) => {
+        // Check for a newer service worker hourly so deployed fixes are
+        // not stuck behind a stale cache in a long-lived PWA install.
+        window.setInterval(() => registration.update().catch(() => {}), 60 * 60 * 1000);
+      })
       .catch(() => {
         /* offline support is best-effort */
       });
