@@ -2,7 +2,7 @@
 // returning users promptly; cache-first only for hashed build assets.
 // Only successful same-origin responses are cached. The vault itself
 // lives in IndexedDB (encrypted), never in this cache.
-const CACHE = "myvault-v7";
+const CACHE = "myvault-v8";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
