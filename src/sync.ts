@@ -280,7 +280,14 @@ export class GitHubSyncClient {
   private token: string;
   private fetchFn: FetchFn;
 
-  constructor(settings: SyncSettings, token: string, fetchFn: FetchFn = fetch) {
+  constructor(
+    settings: SyncSettings,
+    token: string,
+    // Never default to bare `fetch`: storing it and calling it as
+    // this.fetchFn(...) loses the window receiver, and browsers/webviews
+    // throw "Illegal invocation" before any network request is made.
+    fetchFn: FetchFn = (input, init) => globalThis.fetch(input, init),
+  ) {
     validateSettings(settings);
     if (!token.trim())
       throw new GitHubSyncError("Enter your GitHub token first.");
@@ -320,9 +327,20 @@ export class GitHubSyncClient {
         referrerPolicy: "no-referrer",
         redirect: "error",
       });
-    } catch {
+    } catch (e) {
+      // Browsers report genuine network/CORS failures as a TypeError
+      // ("Failed to fetch" / "NetworkError..."). Anything else is a bug
+      // in the request itself — say so instead of blaming the connection.
+      // Error name/message only; the token is never included.
+      const detail =
+        e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+      if (/failed to fetch|networkerror|load failed/i.test(detail)) {
+        throw new GitHubSyncError(
+          "Could not reach api.github.com. Check your internet connection and try again.",
+        );
+      }
       throw new GitHubSyncError(
-        "Could not reach api.github.com. Check your internet connection and try again.",
+        `Sync request failed before reaching GitHub (${detail}).`,
       );
     }
     return response;

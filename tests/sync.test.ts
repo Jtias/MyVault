@@ -247,6 +247,44 @@ async function main() {
   await checkThrows("corrupt remote rejected", () => pullNow(makeDeps(corruptRepo, keepLocal)), /not a valid/);
   check("corrupt remote left local intact", keepLocal.text === makeVault(9));
 
+  // regression: default fetch must keep its global receiver.
+  // Browsers/webviews throw "Illegal invocation" when window.fetch is
+  // stored unbound and called as a method; simulate that here.
+  const realFetch = globalThis.fetch;
+  const repo2: MockRepo = { isPrivate: true, file: null, counter: 0, failStatus: null };
+  const inner = mockFetch(repo2);
+  globalThis.fetch = function (this: unknown, ...args: Parameters<typeof fetch>) {
+    if (this !== globalThis)
+      throw new TypeError(
+        "Failed to execute 'fetch' on 'Window': Illegal invocation",
+      );
+    return inner(...args);
+  } as typeof fetch;
+  try {
+    const client = new GitHubSyncClient(
+      { owner: "Jtias", repo: "MyVaultSync", branch: "main", path: "vault.evault.json" },
+      "test-token",
+    );
+    const info = await client.checkRepo();
+    check("default fetch keeps global receiver", info.private === true);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  // non-network fetch errors are not mislabeled as connection failures
+  const illegalClient = new GitHubSyncClient(
+    { owner: "Jtias", repo: "MyVaultSync", branch: "main", path: "vault.evault.json" },
+    "test-token",
+    (() => {
+      throw new TypeError("Illegal invocation");
+    }) as typeof fetch,
+  );
+  await checkThrows(
+    "illegal invocation not mislabeled",
+    () => illegalClient.checkRepo(),
+    /before reaching GitHub.*Illegal invocation/,
+  );
+
   // hash sanity
   check("sha256 hex length", (await sha256Hex("x")).length === 64);
 
