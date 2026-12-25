@@ -415,3 +415,13 @@ select:focus-visible, a:focus-visible {
   outline-offset: 1px;
 }
 * { scrollbar-color: var(--border) transparent; }
+
+/* GitHub sync panel */
+.sync-panel { display: flex; flex-direction: column; gap: 0.6rem; margin-top: 0.8rem; }
+.sync-panel h3 { margin: 0; }
+.sync-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; }
+@media (max-width: 640px) { .sync-grid { grid-template-columns: 1fr; } }
+.token-row { display: flex; gap: 0.5rem; }
+.token-row input { flex: 1; }
+.conflict-actions { display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.8rem; }
+.conflict-actions button { text-align: left; }

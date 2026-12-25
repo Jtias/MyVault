@@ -10,6 +10,7 @@ import {
 import { backend, onVaultChangedElsewhere } from "./backend";
 import type { FileItem, Item, NoteItem, SecretItem } from "./types";
 import RichEditor from "./editor/RichEditor";
+import SyncPanel from "./SyncPanel";
 import myVaultLogo from "./assets/myvault-logo.png";
 import {
   PREVIEW_CAPS,
@@ -250,6 +251,7 @@ export default function App() {
   const [genSymbols, setGenSymbols] = useState(true);
   const [preview, setPreview] = useState<FileItem | null>(null);
   const [showSecretPassword, setShowSecretPassword] = useState(false);
+  const [showSyncRestore, setShowSyncRestore] = useState(false);
   const lockTimer = useRef<number | undefined>(undefined);
   const itemsRef = useRef<Item[]>([]);
   itemsRef.current = items;
@@ -285,6 +287,7 @@ export default function App() {
     setNewPw("");
     setShowSettings(false);
     setShowSecretPassword(false);
+    setShowSyncRestore(false);
     setSaveStatus("");
     savedSnapshot.current = "";
     window.clearTimeout(autosaveTimer.current);
@@ -676,7 +679,7 @@ export default function App() {
           <h1>MyVault</h1>
           <p className="muted">
             {isSetup
-              ? "Create your vault. Everything is encrypted on this device with your master password. There is no account and no server."
+              ? "Create your vault. Everything is encrypted on this device with your master password. No account is required; optional GitHub sync stores only the encrypted file."
               : "Enter your master password to unlock. Decryption happens only on this device."}
           </p>
           {error && <div className="error">{error}</div>}
@@ -751,6 +754,25 @@ export default function App() {
           >
             Import encrypted backup…
           </button>
+          <button
+            className="link"
+            onClick={() => setShowSyncRestore(!showSyncRestore)}
+          >
+            {showSyncRestore
+              ? "Hide GitHub sync restore"
+              : "Restore from GitHub sync…"}
+          </button>
+          {showSyncRestore && (
+            <SyncPanel
+              compact
+              onVaultReplaced={() => {
+                setShowSyncRestore(false);
+                setUseRecovery(false);
+                setScreen("unlock");
+                flash("Vault pulled from GitHub. Unlock with your master password.");
+              }}
+            />
+          )}
           {notice && <div className="notice">{notice}</div>}
           <p className="muted small">
             {backend.isDesktop
@@ -903,6 +925,12 @@ export default function App() {
               Import encrypted backup (replaces current vault)
             </button>
           </div>
+          <SyncPanel
+            onVaultReplaced={() => {
+              void doLock();
+              flash("Vault pulled from GitHub. Unlock with your master password.");
+            }}
+          />
           <h3>Change master password</h3>
           <div className="row">
             <input

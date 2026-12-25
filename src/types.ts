@@ -93,4 +93,13 @@ export interface VaultBackend {
   getFileData(id: string): Promise<Uint8Array>;
   /** Decrypt a file and save it to a user-chosen destination. */
   downloadFile(item: FileItem): Promise<void>;
+  /** Raw encrypted vault text, or null if no vault exists yet.
+   *  Used by GitHub sync; contains ciphertext only. */
+  getVaultText(): Promise<string | null>;
+  /** Validate, back up the current local vault, replace it with the
+   *  given encrypted vault text, and lock. Used by sync pull/import. */
+  replaceVaultText(text: string): Promise<void>;
+  /** Save encrypted vault text as a backup file (user-chosen path on
+   *  desktop, browser download on web) without replacing the local vault. */
+  saveVaultBackupText(text: string, suggestedName: string): Promise<void>;
 }

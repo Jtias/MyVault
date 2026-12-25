@@ -134,6 +134,20 @@ class TauriBackend implements VaultBackend {
     // Plaintext is written by Rust only to this user-chosen path.
     if (dest) await this.invoke("download_file", { id: item.id, dest });
   }
+  async getVaultText() {
+    return this.invoke<string | null>("get_vault_text");
+  }
+  async replaceVaultText(text: string) {
+    await this.invoke("replace_vault_text", { text });
+  }
+  async saveVaultBackupText(text: string, suggestedName: string) {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const dest = await save({
+      defaultPath: safeDownloadName(suggestedName),
+      filters: [{ name: "MyVault", extensions: ["json"] }],
+    });
+    if (dest) await this.invoke("save_vault_backup_text", { dest, text });
+  }
   async copyText(text: string) {
     const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
     await writeText(text);
@@ -278,6 +292,27 @@ class WebBackend implements VaultBackend {
     a.click();
     // Give the browser a moment to start the download before revoking,
     // which matters for large blobs.
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  }
+  async getVaultText() {
+    return idbGetVault();
+  }
+  async replaceVaultText(text: string) {
+    parseVaultFile(text); // validate before replacing
+    await idbBackupCurrentVault(); // keep pre-replace vault recoverable
+    await this.lock();
+    await idbSetVault(text);
+    broadcastVaultChanged();
+  }
+  async saveVaultBackupText(text: string, suggestedName: string) {
+    parseVaultFile(text);
+    const url = URL.createObjectURL(
+      new Blob([text], { type: "application/json" }),
+    );
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = safeDownloadName(suggestedName);
+    a.click();
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
   }
   async copyText(text: string) {

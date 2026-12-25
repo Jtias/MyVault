@@ -300,6 +300,62 @@ fn import_backup(app: AppHandle, state: State<AppState>, src: String) -> Result<
     Ok(())
 }
 
+/// Raw encrypted vault text for GitHub sync (ciphertext only), or None
+/// if no vault exists yet. Validated before handing it to the frontend.
+#[tauri::command]
+fn get_vault_text(app: AppHandle) -> Result<Option<String>, String> {
+    let path = vault_path(&app)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_IMPORT_BYTES {
+        return Err("vault file is too large".into());
+    }
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    VaultFile::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map(Some).map_err(|e| e.to_string())
+}
+
+/// Replace the local vault with downloaded encrypted vault text (sync
+/// pull): validate first, keep the previous vault as a local backup
+/// copy, then lock so the new vault is opened with its own password.
+#[tauri::command]
+fn replace_vault_text(
+    app: AppHandle,
+    state: State<AppState>,
+    text: String,
+) -> Result<(), String> {
+    if text.len() as u64 > MAX_IMPORT_BYTES {
+        return Err("downloaded vault is too large".into());
+    }
+    // Hold the session lock for the whole replace, as in import_backup.
+    let mut guard = state.session.lock().unwrap();
+    VaultFile::from_bytes(text.as_bytes()).map_err(|e| e.to_string())?;
+    let dest = vault_path(&app)?;
+    if dest.exists() {
+        let previous = dest.with_extension("previous.evault.json");
+        if let Ok(old) = fs::read(&dest) {
+            let _ = write_atomic(&previous, &old);
+        }
+    }
+    write_atomic(&dest, text.as_bytes())?;
+    *guard = None;
+    Ok(())
+}
+
+/// Save downloaded encrypted vault text as a backup file at a
+/// user-chosen path, without replacing the local vault (conflict
+/// resolution "download remote as backup").
+#[tauri::command]
+fn save_vault_backup_text(dest: String, text: String) -> Result<(), String> {
+    if text.len() as u64 > MAX_IMPORT_BYTES {
+        return Err("downloaded vault is too large".into());
+    }
+    VaultFile::from_bytes(text.as_bytes()).map_err(|e| e.to_string())?;
+    write_atomic(&PathBuf::from(dest), text.as_bytes())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -323,7 +379,10 @@ pub fn run() {
             change_password,
             generate,
             export_backup,
-            import_backup
+            import_backup,
+            get_vault_text,
+            replace_vault_text,
+            save_vault_backup_text
         ])
         .run(tauri::generate_context!())
         .expect("error while running MyVault");
