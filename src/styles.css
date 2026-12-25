@@ -425,3 +425,5 @@ select:focus-visible, a:focus-visible {
 .token-row input { flex: 1; }
 .conflict-actions { display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.8rem; }
 .conflict-actions button { text-align: left; }
+
+.sync-indicator { white-space: nowrap; font-weight: 600; }

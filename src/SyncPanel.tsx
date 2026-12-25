@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { backend } from "./backend";
+import { autoSync, type AutoSyncStatus } from "./auto-sync";
 import {
   GitHubSyncClient,
   clearSavedToken,
@@ -44,6 +45,10 @@ export default function SyncPanel({
   const [status, setStatus] = useState("");
   const [lastSync, setLastSync] = useState(() => loadSyncState(loadSettings()));
   const [conflictOpen, setConflictOpen] = useState(false);
+  const [autoStatus, setAutoStatus] = useState<AutoSyncStatus>(() =>
+    autoSync.getStatus(),
+  );
+  useEffect(() => autoSync.subscribe(setAutoStatus), []);
   const conflictResolve = useRef<((choice: ConflictChoice) => void) | null>(null);
 
   // If this panel unmounts mid-conflict (e.g. auto-lock), resolve as
@@ -109,7 +114,10 @@ export default function SyncPanel({
       validateSettings(settings);
       saveSettings(settings, effectiveToken);
       setHasSavedToken(loadSavedToken() !== "");
-      const message = await fn();
+      const message = await autoSync.runManual(fn);
+      // A successful manual action proves settings/token work: clear any
+      // auth pause and let auto-sync resume/check.
+      autoSync.refreshSettings(true);
       setStatus(message);
       refreshLastSync();
     } catch (e) {
@@ -165,6 +173,7 @@ export default function SyncPanel({
     setSettings((s) => ({ ...s, rememberToken: false }));
     setError("");
     setStatus("Token cleared from this device. Sync settings kept.");
+    autoSync.refreshSettings(false);
   };
 
   const chooseConflict = (choice: ConflictChoice) => {
@@ -196,8 +205,9 @@ export default function SyncPanel({
       <p className="muted small">
         Syncs only the encrypted vault file to a private GitHub repo. Your
         master password and recovery key never leave this device; the token
-        is sent only to api.github.com. Sync is manual — nothing uploads
-        automatically.
+        is sent only to api.github.com. With auto-sync on, changes upload a
+        few seconds after you make them and newer GitHub versions are
+        pulled automatically — conflicts always ask, never overwrite.
       </p>
       {error && <div className="error">{error}</div>}
       {status && <div className="notice">{status}</div>}
@@ -237,6 +247,24 @@ export default function SyncPanel({
         />
         Remember token on this device
       </label>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={settings.autoSync}
+          onChange={(e) =>
+            setSettings({ ...settings, autoSync: e.target.checked })
+          }
+        />
+        Auto-sync {settings.autoSync ? "(on)" : "(off — manual only)"}
+      </label>
+      {settings.autoSync && !settings.rememberToken && (
+        <p className="muted small">
+          Auto-sync cannot run after lock or restart unless the token is
+          remembered on this device. Check “Remember token on this device”
+          above and Save settings to enable it, or turn auto-sync off and
+          keep syncing manually.
+        </p>
+      )}
       <p className="muted small">
         {settings.rememberToken
           ? backend.isDesktop
@@ -276,6 +304,13 @@ export default function SyncPanel({
         {lastSync
           ? `Last sync: ${new Date(lastSync.lastSyncAt).toLocaleString()} (${lastSync.lastAction}).`
           : "No successful sync recorded on this device yet."}
+      </p>
+      <p className="muted small" aria-live="polite">
+        {autoStatus.phase === "syncing" && "⟳ "}
+        {autoStatus.message}
+        {autoStatus.nextRetryAt
+          ? ` Next retry ${new Date(autoStatus.nextRetryAt).toLocaleTimeString()}.`
+          : ""}
       </p>
 
       {conflictOpen && (

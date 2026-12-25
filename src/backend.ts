@@ -36,6 +36,8 @@ const vaultChannel =
   typeof BroadcastChannel !== "undefined"
     ? new BroadcastChannel("myvault-vault-changed")
     : null;
+// Node (tests) only: do not keep the process alive for this channel.
+(vaultChannel as { unref?: () => void } | null)?.unref?.();
 export function onVaultChangedElsewhere(cb: () => void): () => void {
   if (!vaultChannel) return () => {};
   const handler = () => cb();

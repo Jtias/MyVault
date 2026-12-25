@@ -4,8 +4,10 @@
 // master password and recovery key are never sent anywhere, and the
 // GitHub token is sent only to api.github.com (enforced by CSP
 // connect-src as well as by this code, which builds every URL from a
-// fixed host). Sync is manual: nothing here runs on a timer or after
-// edits, so there are no background race conditions to reason about.
+// fixed host). Manual sync lives here; auto-sync scheduling (debounce,
+// periodic checks, backoff, cross-tab lock) lives in auto-sync.ts and
+// reuses the same decision/conflict logic, so neither path can silently
+// overwrite the other side.
 
 import { parseVaultFile } from "./vault-web";
 
@@ -16,6 +18,10 @@ export interface SyncSettings {
   path: string;
   /** Persist the token on this device. Off unless the user opts in. */
   rememberToken: boolean;
+  /** Automatic push/pull. Default on, but it can only run when sync is
+   *  configured AND the token is remembered on this device (otherwise
+   *  there is no token available after lock/restart). */
+  autoSync: boolean;
 }
 
 export interface SyncState {
@@ -35,6 +41,7 @@ export const DEFAULT_SETTINGS: SyncSettings = {
   branch: "main",
   path: "vault.evault.json",
   rememberToken: false,
+  autoSync: true,
 };
 
 /** GitHub rejects files of 100 MB or more in a normal repo. */
@@ -66,6 +73,8 @@ export function loadSettings(): SyncSettings {
       branch: typeof parsed.branch === "string" && parsed.branch ? parsed.branch : DEFAULT_SETTINGS.branch,
       path: typeof parsed.path === "string" && parsed.path ? parsed.path : DEFAULT_SETTINGS.path,
       rememberToken: parsed.rememberToken === true,
+      // Settings saved before auto-sync existed have no flag: default on.
+      autoSync: parsed.autoSync !== false,
     };
   } catch {
     return { ...DEFAULT_SETTINGS };
@@ -235,7 +244,28 @@ export interface RemoteFile {
 
 type FetchFn = typeof fetch;
 
-export class GitHubSyncError extends Error {}
+export type SyncErrorKind = "auth" | "rate-limit" | "network" | "other";
+
+export class GitHubSyncError extends Error {
+  readonly kind: SyncErrorKind;
+  readonly status: number | null;
+  constructor(message: string, kind: SyncErrorKind = "other", status: number | null = null) {
+    super(message);
+    this.name = "GitHubSyncError";
+    this.kind = kind;
+    this.status = status;
+  }
+}
+
+/** Classify a sync failure for auto-sync retry policy: auth failures
+ *  pause auto-sync until settings are fixed; rate limits and network
+ *  failures back off and retry; everything else backs off too. */
+export function classifySyncError(e: unknown): SyncErrorKind {
+  if (e instanceof GitHubSyncError) return e.kind;
+  const detail = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+  if (/failed to fetch|networkerror|load failed/i.test(detail)) return "network";
+  return "other";
+}
 
 function apiError(status: number, headers: Headers, bodyText: string): GitHubSyncError {
   let detail = "";
@@ -249,14 +279,17 @@ function apiError(status: number, headers: Headers, bodyText: string): GitHubSyn
   if (status === 401)
     return new GitHubSyncError(
       "GitHub rejected the token (401). It may be expired, revoked, or mistyped. Create a new fine-grained token for the sync repo and try again.",
+      "auth", 401,
     );
   if (status === 403 && (remaining === "0" || /rate limit/i.test(detail)))
     return new GitHubSyncError(
       "GitHub API rate limit reached (403). Wait a while and try syncing again.",
+      "rate-limit", 403,
     );
   if (status === 403)
     return new GitHubSyncError(
       `GitHub refused the request (403)${detail ? `: ${detail}` : ""}. Check the token has Contents read/write on the sync repo only.`,
+      "auth", 403,
     );
   if (status === 404)
     return new GitHubSyncError(
@@ -337,6 +370,7 @@ export class GitHubSyncClient {
       if (/failed to fetch|networkerror|load failed/i.test(detail)) {
         throw new GitHubSyncError(
           "Could not reach api.github.com. Check your internet connection and try again.",
+          "network",
         );
       }
       throw new GitHubSyncError(
@@ -472,10 +506,16 @@ export interface SyncDeps {
   /** Ask before pushing a very large vault. */
   confirmLargePush: (bytes: number) => Promise<boolean>;
   onConflict: () => Promise<ConflictChoice>;
+  /** Auto-sync restrictions. When set, a push/pull that is not allowed
+   *  right now (e.g. push while locked, pull while editing) returns a
+   *  "deferred" outcome instead of touching either side. */
+  auto?: { allowPush: boolean; allowPull: boolean };
 }
 
 export interface SyncOutcome {
-  action: "pushed" | "pulled" | "up-to-date" | "cancelled" | "downloaded-remote";
+  action:
+    | "pushed" | "pulled" | "up-to-date" | "cancelled"
+    | "downloaded-remote" | "deferred";
   message: string;
   /** True when the local vault was replaced (caller should lock/reload). */
   replacedLocal: boolean;
@@ -587,8 +627,20 @@ export async function syncNow(deps: SyncDeps): Promise<SyncOutcome> {
       return { action: "up-to-date", message: "Already in sync.", replacedLocal: false };
     }
     case "push":
+      if (deps.auto && !deps.auto.allowPush)
+        return {
+          action: "deferred",
+          message: "Local changes will auto-sync after you unlock.",
+          replacedLocal: false,
+        };
       return pushLocal(deps, localText!, remote?.sha ?? null);
     case "pull": {
+      if (deps.auto && !deps.auto.allowPull)
+        return {
+          action: "deferred",
+          message: "A newer vault is on GitHub. It will be pulled when you finish editing.",
+          replacedLocal: false,
+        };
       if (remote!.text === null) remote = await deps.client.getRemoteFile(true);
       if (localText !== null && !(await deps.confirmPullOverwrite()))
         return { action: "cancelled", message: "Pull cancelled.", replacedLocal: false };

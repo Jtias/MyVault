@@ -3,7 +3,15 @@
 // No real token or network is involved.
 
 import {
+  SyncScheduler,
+  isOtherTabEditing,
+  nextBackoffMs,
+  tryAcquireLock,
+} from "../src/auto-sync";
+import {
   GitHubSyncClient,
+  GitHubSyncError,
+  classifySyncError,
   base64ToText,
   decideSync,
   pullNow,
@@ -124,6 +132,7 @@ const settings: SyncSettings = {
   branch: "main",
   path: "vault.evault.json",
   rememberToken: false,
+  autoSync: true,
 };
 
 function makeDeps(
@@ -262,7 +271,7 @@ async function main() {
   } as typeof fetch;
   try {
     const client = new GitHubSyncClient(
-      { owner: "Jtias", repo: "MyVaultSync", branch: "main", path: "vault.evault.json" },
+      { ...settings },
       "test-token",
     );
     const info = await client.checkRepo();
@@ -273,7 +282,7 @@ async function main() {
 
   // non-network fetch errors are not mislabeled as connection failures
   const illegalClient = new GitHubSyncClient(
-    { owner: "Jtias", repo: "MyVaultSync", branch: "main", path: "vault.evault.json" },
+    { ...settings },
     "test-token",
     (() => {
       throw new TypeError("Illegal invocation");
@@ -284,6 +293,125 @@ async function main() {
     () => illegalClient.checkRepo(),
     /before reaching GitHub.*Illegal invocation/,
   );
+
+
+  // ---- auto-sync: scheduler debounce/coalescing/concurrency --------------
+  {
+    const timers = new Map<number, () => void>();
+    let nextId = 1;
+    const fakeTimers = {
+      setTimeout: (fn: () => void) => {
+        const id = nextId++;
+        timers.set(id, fn);
+        return id;
+      },
+      clearTimeout: (h: unknown) => void timers.delete(h as number),
+    };
+    const flushTimers = () => {
+      const fns = [...timers.values()];
+      timers.clear();
+      fns.forEach((f) => f());
+    };
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+
+    const runs: string[] = [];
+    const sched = new SyncScheduler(async (reason) => {
+      runs.push(reason);
+    }, fakeTimers);
+    sched.schedule("change", 4000);
+    sched.schedule("change", 4000);
+    sched.schedule("change", 4000);
+    check("debounce coalesces rapid edits", timers.size === 1 && runs.length === 0);
+    flushTimers();
+    await tick();
+    check("debounced run fires once", runs.length === 1 && runs[0] === "change");
+
+    // concurrent triggers queue exactly one follow-up
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const runs2: string[] = [];
+    let first = true;
+    const sched2 = new SyncScheduler(async (reason) => {
+      runs2.push(reason);
+      if (first) {
+        first = false;
+        await gate;
+      }
+    }, fakeTimers);
+    const p1 = sched2.trigger("change");
+    void sched2.trigger("periodic");
+    void sched2.trigger("focus");
+    void sched2.trigger("change");
+    check("no concurrent run while busy", runs2.length === 1);
+    release();
+    await p1;
+    await tick();
+    check("queued triggers coalesce to one follow-up", runs2.length === 2);
+
+    // manual runExclusive waits for auto run
+    let release2!: () => void;
+    const gate2 = new Promise<void>((r) => (release2 = r));
+    const order: string[] = [];
+    const sched3 = new SyncScheduler(async () => {
+      order.push("auto-start");
+      await gate2;
+      order.push("auto-end");
+    }, fakeTimers);
+    void sched3.trigger("change");
+    const manual = sched3.runExclusive(async () => {
+      order.push("manual");
+      return 42;
+    });
+    await tick();
+    check("manual waits for auto", order.join() === "auto-start");
+    release2();
+    check("manual runs after auto", (await manual) === 42 && order.join() === "auto-start,auto-end,manual");
+  }
+
+  // ---- auto-sync: backoff, tab lock, error classification -----------------
+  check("backoff grows and caps",
+    nextBackoffMs(0) === 30_000 && nextBackoffMs(1) === 60_000 &&
+    nextBackoffMs(3) === 240_000 && nextBackoffMs(20) === 15 * 60_000);
+  check("tab lock free", tryAcquireLock(null, "a", 1000)?.owner === "a");
+  check("tab lock held by other", tryAcquireLock({ owner: "b", expiresAt: 5000 }, "a", 1000) === null);
+  check("tab lock expired can be taken", tryAcquireLock({ owner: "b", expiresAt: 500 }, "a", 1000)?.owner === "a");
+  check("tab lock own renews", tryAcquireLock({ owner: "a", expiresAt: 5000 }, "a", 1000)?.expiresAt === 1000 + 45_000);
+  check("other tab editing defers pull",
+    isOtherTabEditing({ owner: "b", expiresAt: 5000 }, "a", 1000) &&
+    !isOtherTabEditing({ owner: "a", expiresAt: 5000 }, "a", 1000) &&
+    !isOtherTabEditing({ owner: "b", expiresAt: 500 }, "a", 1000) &&
+    !isOtherTabEditing(null, "a", 1000));
+  check("classify auth", classifySyncError(new GitHubSyncError("x", "auth", 401)) === "auth");
+  check("classify rate-limit", classifySyncError(new GitHubSyncError("x", "rate-limit", 403)) === "rate-limit");
+  check("classify network", classifySyncError(new TypeError("Failed to fetch")) === "network");
+
+  // ---- auto-sync restrictions: no push while locked, no pull while editing
+  {
+    store.clear();
+    const repoA: MockRepo = { isPrivate: true, file: null, counter: 0, failStatus: null };
+    const localA = { text: makeVault(11) as string | null };
+    outcome = await syncNow(makeDeps(repoA, localA));
+    check("auto setup push", outcome.action === "pushed");
+    localA.text = makeVault(12);
+    const lockedDeps = makeDeps(repoA, localA);
+    lockedDeps.auto = { allowPush: false, allowPull: true };
+    outcome = await syncNow(lockedDeps);
+    check("auto-push deferred while locked",
+      outcome.action === "deferred" && repoA.file?.text === makeVault(11));
+    outcome = await syncNow(makeDeps(repoA, localA));
+    check("push proceeds after unlock", outcome.action === "pushed" && repoA.file?.text === makeVault(12));
+    repoA.file = { text: makeVault(13), sha: "sha-auto-remote" };
+    const editingDeps = makeDeps(repoA, localA);
+    editingDeps.auto = { allowPush: true, allowPull: false };
+    outcome = await syncNow(editingDeps);
+    check("auto-pull deferred while editing",
+      outcome.action === "deferred" && localA.text === makeVault(12));
+    const pullDeps = makeDeps(repoA, localA);
+    pullDeps.auto = { allowPush: true, allowPull: true };
+    outcome = await syncNow(pullDeps);
+    check("auto-pull proceeds when safe",
+      outcome.action === "pulled" && localA.text === makeVault(13) && outcome.replacedLocal);
+  }
 
   // hash sanity
   check("sha256 hex length", (await sha256Hex("x")).length === 64);

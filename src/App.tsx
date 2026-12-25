@@ -11,6 +11,8 @@ import { backend, onVaultChangedElsewhere } from "./backend";
 import type { FileItem, Item, NoteItem, SecretItem } from "./types";
 import RichEditor from "./editor/RichEditor";
 import SyncPanel from "./SyncPanel";
+import { autoSync, type AutoSyncStatus } from "./auto-sync";
+import type { ConflictChoice } from "./sync";
 import myVaultLogo from "./assets/myvault-logo.png";
 import {
   PREVIEW_CAPS,
@@ -252,11 +254,18 @@ export default function App() {
   const [preview, setPreview] = useState<FileItem | null>(null);
   const [showSecretPassword, setShowSecretPassword] = useState(false);
   const [showSyncRestore, setShowSyncRestore] = useState(false);
+  const [autoStatus, setAutoStatus] = useState<AutoSyncStatus>(() =>
+    autoSync.getStatus(),
+  );
+  const [autoConflictOpen, setAutoConflictOpen] = useState(false);
+  const autoConflictResolve = useRef<((c: ConflictChoice) => void) | null>(null);
+  const screenRef = useRef<Screen>("loading");
   const lockTimer = useRef<number | undefined>(undefined);
   const itemsRef = useRef<Item[]>([]);
   itemsRef.current = items;
   const draftRef = useRef<Draft | null>(null);
   draftRef.current = draft;
+  screenRef.current = screen;
   const savedSnapshot = useRef<string>("");
   const autosaveTimer = useRef<number | undefined>(undefined);
   // Inline-image uploads in flight: autosave must wait, or backend GC could
@@ -269,6 +278,10 @@ export default function App() {
   };
 
   const doLock = useCallback(async () => {
+    autoSync.notifyLocked();
+    autoConflictResolve.current?.("cancel");
+    autoConflictResolve.current = null;
+    setAutoConflictOpen(false);
     // Clear every piece of plaintext-bearing UI state first; backend lock
     // in finally so a hang/throw cannot leave the UI unlocked.
     setItems([]);
@@ -298,6 +311,41 @@ export default function App() {
       /* UI is already locked; backend session drop is best effort here */
     }
   }, []);
+
+  // Auto-sync: debounced push after changes, pull checks on
+  // open/unlock/focus/periodically. Controller enforces locked/editing
+  // safety; here we only supply context and UI reactions.
+  useEffect(() => {
+    const unsubscribe = autoSync.subscribe(setAutoStatus);
+    autoSync.start({
+      getContext: () => ({
+        unlocked: screenRef.current === "main",
+        editing: draftRef.current !== null,
+      }),
+      onVaultReplaced: (message) => {
+        if (screenRef.current === "main") void doLock();
+        else setScreen("unlock");
+        flash(
+          message.includes("Unlock")
+            ? message
+            : "Vault updated from GitHub. Unlock with your master password.",
+        );
+      },
+      onConflict: () =>
+        new Promise<ConflictChoice>((resolve) => {
+          autoConflictResolve.current = resolve;
+          setAutoConflictOpen(true);
+        }),
+      onNotice: (message) => flash(message),
+    });
+    return unsubscribe;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doLock]);
+
+  // Tell other tabs an editor is open here so their auto-pull defers.
+  useEffect(() => {
+    autoSync.setEditingPresence(draft !== null && screen === "main");
+  }, [draft, screen]);
 
   // Another tab changed/imported the vault: lock here rather than let a
   // stale whole-vault autosave overwrite newer state.
@@ -361,6 +409,8 @@ export default function App() {
     setRecoveryToShow("");
     setSavedRecovery(false);
     setScreen("main");
+    screenRef.current = "main";
+    autoSync.notifyUnlocked();
   };
 
   const create = () =>
@@ -418,6 +468,7 @@ export default function App() {
       itemsRef.current = list;
       savedSnapshot.current = snapshotOf(d);
       setSaveStatus("saved");
+      autoSync.notifyVaultChanged();
       return toSave;
     } catch (e) {
       setSaveStatus("error");
@@ -472,6 +523,8 @@ export default function App() {
       window.clearTimeout(autosaveTimer.current);
       await persistDraft(draft);
       setDraft(null);
+      draftRef.current = null;
+      autoSync.notifyEditingEnded();
       flash("Saved (encrypted).");
     });
 
@@ -483,6 +536,8 @@ export default function App() {
       if (draft.title.trim() && snapshotOf(draft) !== savedSnapshot.current)
         await persistDraft(draft);
       setDraft(null);
+      draftRef.current = null;
+      autoSync.notifyEditingEnded();
     });
 
   const remove = (item: Item) =>
@@ -499,7 +554,12 @@ export default function App() {
       const list = await backend.deleteItem(item.id);
       setItems(list);
       itemsRef.current = list;
-      if (draft?.id === item.id) setDraft(null);
+      autoSync.notifyVaultChanged();
+      if (draft?.id === item.id) {
+        setDraft(null);
+        draftRef.current = null;
+        autoSync.notifyEditingEnded();
+      }
       if (preview?.id === item.id) setPreview(null);
     });
 
@@ -524,6 +584,7 @@ export default function App() {
         setItems(list);
         itemsRef.current = list;
       }
+      if (files.length > 0) autoSync.notifyVaultChanged();
       return list;
     },
     [],
@@ -585,6 +646,7 @@ export default function App() {
       });
       setItems(list);
       itemsRef.current = list;
+      autoSync.notifyVaultChanged();
     });
 
   const replaceFileWith = (item: FileItem, file: File) =>
@@ -599,6 +661,7 @@ export default function App() {
       );
       setItems(list);
       itemsRef.current = list;
+      autoSync.notifyVaultChanged();
       flash(`Replaced "${item.name}".`);
     });
 
@@ -609,6 +672,7 @@ export default function App() {
       const list = await backend.saveItem({ ...item, tags, updated_at: now() });
       setItems(list);
       itemsRef.current = list;
+      autoSync.notifyVaultChanged();
     });
 
   // ---- Listing / search ------------------------------------------------------
@@ -884,6 +948,27 @@ export default function App() {
           <button onClick={() => openDraft(blankSecret())}>+ Secret</button>
           <button onClick={() => setFilter("file")}>+ File</button>
           {themeToggle}
+          <button
+            className="sync-indicator"
+            title={autoStatus.message}
+            onClick={() => setShowSettings(true)}
+          >
+            {autoStatus.phase === "syncing"
+              ? "⟳ Syncing…"
+              : autoStatus.phase === "conflict"
+                ? "⚠ Sync conflict"
+                : autoStatus.phase === "paused-auth"
+                  ? "⚠ Sync paused"
+                  : autoStatus.phase === "error"
+                    ? "⚠ Sync retrying"
+                    : autoStatus.phase === "deferred"
+                      ? "↓ Sync waiting"
+                      : autoStatus.phase === "needs-token"
+                        ? "Sync: manual"
+                        : autoStatus.phase === "idle"
+                          ? "✓ Auto-sync"
+                          : "Sync: manual"}
+          </button>
           <button onClick={() => setShowSettings(!showSettings)}>Settings</button>
           <button onClick={doLock}>Lock</button>
         </div>
@@ -948,6 +1033,7 @@ export default function App() {
                   if (newPw.length < 10)
                     throw new Error("New password must be at least 10 characters.");
                   await backend.changePassword(curPw, newPw);
+                  autoSync.notifyVaultChanged();
                   setCurPw("");
                   setNewPw("");
                   flash("Master password changed. Recovery key still works.");
@@ -1234,6 +1320,57 @@ export default function App() {
           </section>
         )}
       </main>
+
+      {autoConflictOpen && (
+        <div className="modal-overlay">
+          <div className="modal card" role="dialog" aria-modal="true">
+            <h2>Sync conflict</h2>
+            <p className="muted">
+              Both this device and GitHub changed since the last sync.
+              Auto-sync has overwritten nothing. Choose what to do:
+            </p>
+            <div className="conflict-actions">
+              <button
+                onClick={() => {
+                  setAutoConflictOpen(false);
+                  autoConflictResolve.current?.("keep-mine");
+                  autoConflictResolve.current = null;
+                }}
+              >
+                Keep mine — push this device's vault over GitHub's
+              </button>
+              <button
+                onClick={() => {
+                  setAutoConflictOpen(false);
+                  autoConflictResolve.current?.("use-remote");
+                  autoConflictResolve.current = null;
+                }}
+              >
+                Use GitHub's — replace this device's vault (local backup kept,
+                then unlock again)
+              </button>
+              <button
+                onClick={() => {
+                  setAutoConflictOpen(false);
+                  autoConflictResolve.current?.("download-remote");
+                  autoConflictResolve.current = null;
+                }}
+              >
+                Download GitHub's vault as a backup file, change nothing
+              </button>
+              <button
+                onClick={() => {
+                  setAutoConflictOpen(false);
+                  autoConflictResolve.current?.("cancel");
+                  autoConflictResolve.current = null;
+                }}
+              >
+                Decide later — pause auto-sync on this conflict
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {preview && (
         <PreviewModal
