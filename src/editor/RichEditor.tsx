@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState, type ReactNode } from "react";
 import { EditorContent, useEditor, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import TextAlign from "@tiptap/extension-text-align";
@@ -11,6 +11,7 @@ import TableRow from "@tiptap/extension-table-row";
 import TableHeader from "@tiptap/extension-table-header";
 import TableCell from "@tiptap/extension-table-cell";
 import { VaultImage } from "./vaultImage";
+import { ImageIcon } from "../icons";
 
 export interface RichEditorProps {
   /** TipTap/ProseMirror JSON doc, or null for legacy plain-text items. */
@@ -252,7 +253,7 @@ export default function RichEditor(props: RichEditorProps) {
   const inTable = editor.isActive("table");
 
   const btn = (
-    label: string,
+    label: ReactNode,
     title: string,
     active: boolean,
     run: () => void,
@@ -439,7 +440,7 @@ export default function RichEditor(props: RichEditorProps) {
             </>
           )}
           <span className="tool-sep" />
-          {btn("🖼", "Insert image", false, () =>
+          {btn(<ImageIcon size={22} />, "Insert image", false, () =>
             fileInputRef.current?.click(),
           )}
           {btn("↩", "Undo (Ctrl+Z)", false, () => chain().undo().run(), !editor.can().undo())}

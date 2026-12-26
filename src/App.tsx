@@ -16,6 +16,14 @@ import { recordLocalVaultModified, type ConflictChoice } from "./sync";
 import { isDraftDirty, snapshotOfDraft } from "./draft-dirty";
 import myVaultLogo from "./assets/myvault-logo.png";
 import {
+  LockIcon,
+  NoteIcon,
+  SecretIcon,
+  SettingsIcon,
+  SyncIcon,
+  UploadIcon,
+} from "./icons";
+import {
   PREVIEW_CAPS,
   previewKind,
   previewTooLarge,
@@ -71,12 +79,25 @@ function ThemeToggle({
   const next = theme === "dark" ? "light" : "dark";
   return (
     <button
-      className="theme-toggle"
+      className={`theme-switch ${theme}`}
       onClick={onToggle}
+      role="switch"
+      aria-checked={theme === "light"}
       aria-label={`Switch to ${next} mode`}
       title={`Switch to ${next} mode`}
     >
-      {theme === "dark" ? "☀️ Light" : "🌙 Dark"}
+      <span className="theme-switch-icon sun" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+          <circle cx="12" cy="12" r="4" fill="currentColor" stroke="none" />
+          <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+        </svg>
+      </span>
+      <span className="theme-switch-icon moon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+          <path d="M20.6 14.2A8.8 8.8 0 1 1 9.8 3.4a7.2 7.2 0 1 0 10.8 10.8z" />
+        </svg>
+      </span>
+      <span className="theme-switch-knob" aria-hidden="true" />
     </button>
   );
 }
@@ -811,12 +832,11 @@ export default function App() {
   if (screen === "setup" || screen === "unlock") {
     const isSetup = screen === "setup";
     return (
-      <div className="center">
+      <div className="center auth-screen">
+        <div className="screen-toggle">{themeToggle}</div>
         <div className="card auth">
-          <div className="auth-top">{themeToggle}</div>
-          <img className="auth-logo" src={myVaultLogo} alt="MyVault logo" />
-          <h1>MyVault</h1>
-          <p className="muted">
+          <img className="auth-logo" src={myVaultLogo} alt="MyVault" />
+          <p className="muted auth-intro">
             {isSetup
               ? "Create your vault. Everything is encrypted on this device with your master password. No account is required; optional GitHub sync stores only the encrypted file."
               : "Enter your master password to unlock. Decryption happens only on this device."}
@@ -900,7 +920,7 @@ export default function App() {
           >
             {showSyncRestore
               ? "Hide GitHub sync restore"
-              : "Restore from GitHub sync…"}
+              : "Restore from GitHub sync… (beta)"}
           </button>
           {showSyncRestore && (
             <SyncPanel
@@ -926,9 +946,10 @@ export default function App() {
 
   if (screen === "recovery-show") {
     return (
-      <div className="center">
+      <div className="center auth-screen">
+        <div className="screen-toggle">{themeToggle}</div>
         <div className="card auth">
-          <div className="auth-top">{themeToggle}</div>
+          <img className="auth-logo auth-logo-small" src={myVaultLogo} alt="MyVault" />
           <h1>Save your recovery key</h1>
           <p className="muted">
             This is shown <strong>once</strong>. If you forget your master
@@ -1013,43 +1034,58 @@ export default function App() {
 
   return (
     <div className={draft ? "layout editor-open" : "layout"}>
-      {!draft && (
-      <header>
-        <div className="brand">
-          <img className="brand-logo" src={myVaultLogo} alt="" />
-          <h1>MyVault</h1>
-        </div>
-        <div className="header-actions">
-          <button onClick={() => openDraft(blankNote())}>+ Note</button>
-          <button onClick={() => openDraft(blankSecret())}>+ Secret</button>
-          <button onClick={() => setFilter("file")}>+ File</button>
-          {themeToggle}
+      {!draft && !showSettings && (
+      <header className="home-head">
+        <div className="screen-toggle">{themeToggle}</div>
+        <img className="brand-logo" src={myVaultLogo} alt="MyVault" />
+        <nav className="tile-row" aria-label="Vault actions">
+          <button className="tile" onClick={() => openDraft(blankNote())}>
+            <NoteIcon size={44} />
+            <span>New Note</span>
+          </button>
+          <button className="tile" onClick={() => openDraft(blankSecret())}>
+            <SecretIcon size={53} />
+            <span>Locked Item</span>
+          </button>
+          <button className="tile" onClick={() => setFilter("file")}>
+            <UploadIcon size={39} />
+            <span>Upload</span>
+          </button>
           <button
-            className="sync-indicator"
+            className="tile"
             title={autoStatus.message}
             onClick={() => setShowSettings(true)}
           >
-            {autoStatus.phase === "syncing"
-              ? "⟳ Syncing…"
-              : autoStatus.phase === "conflict"
-                ? "⚠ Sync conflict"
-                : autoStatus.phase === "paused-auth"
-                  ? "⚠ Sync paused"
-                  : autoStatus.phase === "error"
-                    ? "⚠ Sync retrying"
-                    : autoStatus.phase === "deferred"
-                      ? "↓ Sync waiting"
-                      : autoStatus.phase === "needs-token"
-                        ? "Sync: manual"
-                        : autoStatus.phase === "idle"
-                          ? autoStatus.lastSuccessAt
-                            ? `✓ Synced ${new Date(autoStatus.lastSuccessAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
-                            : "✓ Auto-sync"
-                          : "Sync: manual"}
+            <SyncIcon size={53} />
+            <span className="tile-sync-label">
+              {autoStatus.phase === "syncing"
+                ? "Syncing…"
+                : autoStatus.phase === "conflict"
+                  ? "⚠ Conflict"
+                  : autoStatus.phase === "paused-auth"
+                    ? "⚠ Paused"
+                    : autoStatus.phase === "error"
+                      ? "⚠ Retrying"
+                      : autoStatus.phase === "deferred"
+                        ? "↓ Waiting"
+                        : autoStatus.phase === "needs-token"
+                          ? "Sync: manual"
+                          : autoStatus.phase === "idle"
+                            ? autoStatus.lastSuccessAt
+                              ? `✓ Synced\n${new Date(autoStatus.lastSuccessAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+                              : "✓ Auto-sync"
+                            : "Sync: manual"}
+            </span>
           </button>
-          <button onClick={() => setShowSettings(!showSettings)}>Settings</button>
-          <button onClick={requestLock}>Lock</button>
-        </div>
+          <button className="tile" onClick={() => setShowSettings(true)}>
+            <SettingsIcon size={51} />
+            <span>Settings</span>
+          </button>
+          <button className="tile" onClick={requestLock}>
+            <LockIcon size={47} />
+            <span>Exit</span>
+          </button>
+        </nav>
       </header>
       )}
 
@@ -1057,8 +1093,35 @@ export default function App() {
       {notice && <div className="notice">{notice}</div>}
 
       {!draft && showSettings && (
-        <section className="card">
-          <h2>Settings</h2>
+        <>
+        <header className="settings-head">
+          <div className="screen-toggle">{themeToggle}</div>
+          <img className="brand-logo settings-logo" src={myVaultLogo} alt="MyVault" />
+          <div className="settings-head-actions">
+            <button
+              className="sync-indicator"
+              title={autoStatus.message}
+              onClick={() => setShowSettings(true)}
+            >
+              {autoStatus.phase === "syncing"
+                ? "⟳ Syncing…"
+                : autoStatus.phase === "idle" && autoStatus.lastSuccessAt
+                  ? `✓ Synced ${new Date(autoStatus.lastSuccessAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+                  : autoStatus.phase === "conflict"
+                    ? "⚠ Sync conflict"
+                    : "✓ Auto-sync"}
+            </button>
+            <button onClick={() => setShowSettings(false)}>Settings</button>
+            <button className="icon-button" onClick={requestLock} aria-label="Lock" title="Lock">
+              <LockIcon size={26} />
+            </button>
+          </div>
+        </header>
+        <section className="card settings-card">
+          <div className="settings-title-row">
+            <button className="back-arrow" onClick={() => setShowSettings(false)} aria-label="Back to list" title="Back to list">⬅</button>
+            <h2>Settings</h2>
+          </div>
           <div className="row">
             <button
               onClick={() =>
@@ -1130,21 +1193,17 @@ export default function App() {
             like everything else.
           </p>
         </section>
+        </>
       )}
 
-      {!draft && (
+      {!draft && !showSettings && (
       <div className="toolbar">
-        <input
-          className="search"
-          autoComplete="off" spellCheck={false}
-          placeholder="Search titles, tags, notes, usernames, file names…"
-          value={query} onChange={(e) => setQuery(e.target.value)}
-        />
+        <div className="tabs">
         {(
           [
             ["all", "All"],
             ["note", "Notes"],
-            ["secret", "Secrets"],
+            ["secret", "Locked"],
             ["file", "Files"],
           ] as [Filter, string][]
         ).map(([f, label]) => (
@@ -1156,11 +1215,18 @@ export default function App() {
             {label}
           </button>
         ))}
+        </div>
+        <input
+          className="search"
+          autoComplete="off" spellCheck={false}
+          placeholder="Search titles, tags, notes, usernames, file names…"
+          value={query} onChange={(e) => setQuery(e.target.value)}
+        />
       </div>
       )}
 
       <main className={draft ? "editor-main" : "columns"}>
-        {!draft && (
+        {!draft && !showSettings && (
         <section className="list">
           {filter === "file" && (
             <DropZone
@@ -1193,7 +1259,7 @@ export default function App() {
                     onClick={() => openDraft({ ...item })}
                     title={item.kind === "note" ? "Open note full screen" : "Open secret full screen"}
                   >
-                    {item.kind === "note" ? "📝" : "🔑"} {item.title}
+                    {item.title}
                   </button>
                   <span className="muted small">
                     {new Date(item.updated_at * 1000).toLocaleString()}
@@ -1206,7 +1272,7 @@ export default function App() {
                     ))}
                   </div>
                 )}
-                <div className="row">
+                <div className="row card-actions">
                   <button onClick={() => openDraft({ ...item })}>Edit</button>
                   <button className="danger" onClick={() => remove(item)}>Delete</button>
                 </div>
@@ -1239,8 +1305,8 @@ export default function App() {
                 ← Back to list
               </button>
               <h2>
-                {items.some((i) => i.id === draft.id) ? "Edit" : "New"}{" "}
-                {draft.kind === "note" ? "note" : "secret"}
+                {draft.title.trim() ||
+                  `${items.some((i) => i.id === draft.id) ? "Edit" : "New"} ${draft.kind === "note" ? "note" : "locked item"}`}
               </h2>
               <span
                 className={draftDirty ? "unsaved-indicator" : "muted small"}
@@ -1264,7 +1330,9 @@ export default function App() {
                     : ""}
               </span>
               {themeToggle}
-              <button onClick={requestLock}>Lock</button>
+              <button className="icon-button" onClick={requestLock} aria-label="Lock" title="Lock">
+                <LockIcon size={24} />
+              </button>
             </div>
             <div className="editor-meta-row">
               <label className="editor-title-field">
@@ -1275,10 +1343,10 @@ export default function App() {
                 />
               </label>
               <label className="editor-tags-field">
-                Tags
+                Tags (comma separated)
                 <input
                   value={tagsText}
-                  placeholder="comma separated"
+                  placeholder="personal, ideas"
                   onChange={(e) => {
                     setTagsText(e.target.value);
                     setDraft({ ...draft, tags: parseTags(e.target.value) });
@@ -1424,7 +1492,9 @@ export default function App() {
                     ? `Saved ${new Date(savedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
                     : ""}
               </span>
+              <span className="save-row-spacer" />
               <button onClick={closeDraft}>← Back to list</button>
+              <button className="danger" onClick={() => remove(draft)}>Delete</button>
             </div>
           </section>
         )}

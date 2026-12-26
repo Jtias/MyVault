@@ -10,7 +10,8 @@
         "minHeight": 520,
         "minWidth": 760,
         "title": "MyVault",
-        "width": 1080
+        "width": 1080,
+        "dragDropEnabled": false
       }
     ]
   },
@@ -33,5 +34,5 @@
   },
   "identifier": "app.encryptedvault.desktop",
   "productName": "MyVault",
-  "version": "0.7.1"
+  "version": "0.8.0"
 }

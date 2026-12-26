@@ -498,3 +498,180 @@ select:focus-visible, a:focus-visible {
 button.primary.save-dirty { box-shadow: 0 0 0 2px var(--accent-soft), 0 0 0 3px var(--accent); }
 button.primary:disabled { opacity: 0.55; cursor: default; }
 .editor-save-row { align-items: center; flex-wrap: wrap; }
+
+/* ---- rev v01: Junan's Figma design (dark) + derived light ---- */
+:root {
+  --icon: #ffffff;
+  --tile-bg: #1e2431;
+  --switch-track: #1e2431;
+  --switch-knob: #e8ebf1;
+}
+:root[data-theme="light"] {
+  --bg: #eef1f6;
+  --panel: #ffffff;
+  --panel-2: #e9edf5;
+  --text: #171b24;
+  --muted: #5b6577;
+  --accent: #3b6fe0;
+  --on-accent: #ffffff;
+  --danger: #d64545;
+  --border: #d3d9e4;
+  --icon: #2a3040;
+  --tile-bg: #e9edf5;
+  --switch-track: #d3d9e4;
+  --switch-knob: #ffffff;
+}
+body {
+  font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+}
+button { font-weight: 500; font-size: 13px; min-height: 34px; }
+input, textarea, select { font-size: 14px; min-height: 38px; }
+label { font-size: 13px; font-weight: 500; color: var(--muted); }
+label input, label textarea, label select { color: var(--text); font-weight: 400; }
+
+/* Theme switch: exactly 58x34 as designed, sun/moon on the switch */
+.screen-toggle { position: absolute; top: 21px; right: 27px; z-index: 5; }
+.theme-switch {
+  position: relative; width: 58px; height: 34px; min-height: 34px;
+  border-radius: 17px; padding: 0; flex: none;
+  background: var(--switch-track); border: 1px solid var(--border);
+  color: var(--muted); cursor: pointer;
+}
+.theme-switch-icon {
+  position: absolute; top: 50%; transform: translateY(-50%);
+  display: grid; place-items: center; pointer-events: none;
+}
+.theme-switch-icon.sun { left: 7px; color: #f5b301; }
+.theme-switch-icon.moon { right: 8px; color: var(--muted); }
+.theme-switch-knob {
+  position: absolute; top: 1px; width: 30px; height: 30px;
+  border-radius: 50%; background: var(--switch-knob);
+  box-shadow: 0 1px 4px rgba(0,0,0,0.35);
+  transition: left 0.18s ease;
+}
+.theme-switch.dark .theme-switch-knob { left: 25px; }
+.theme-switch.light .theme-switch-knob { left: 1px; }
+.theme-switch.dark .theme-switch-icon.moon { color: var(--switch-track); z-index: 1; }
+.theme-switch.light .theme-switch-icon.sun { color: #b97e00; z-index: 1; }
+
+/* Auth (frame 01) */
+.auth-screen { position: relative; }
+.card.auth {
+  width: min(676px, 100%); padding: 27px 38px 34px; gap: 15px;
+  border-radius: 12px;
+}
+.auth-logo { width: min(320px, 72vw); }
+.auth-logo-small { width: min(180px, 50vw); }
+.auth h1 { font-size: 22px; }
+.auth-intro { text-align: center; margin: 0 auto; max-width: 420px; line-height: 1.55; font-size: 14px; }
+.auth label input { min-height: 47px; padding: 0.7rem 1.1rem; }
+.auth button.primary { min-height: 49px; font-size: 15px; font-weight: 600; }
+.auth button.link { font-size: 14px; font-weight: 500; min-height: 0; }
+
+/* Home header (frame 02): centred logo + icon tiles */
+.layout { max-width: 1100px; padding: 0 1rem 1.5rem; gap: 18px; position: relative; }
+.home-head {
+  position: relative; display: flex; flex-direction: column;
+  align-items: center; gap: 8px; padding-top: 16px;
+}
+.brand-logo { width: 180px; height: auto; display: block; }
+.tile-row {
+  display: flex; gap: 24px; flex-wrap: wrap; justify-content: center;
+}
+.tile {
+  width: 100px; height: 84px; border-radius: 19px;
+  background: var(--tile-bg); border: 1px solid var(--border);
+  color: var(--text); display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 5px;
+  padding: 8px 4px 6px; font-size: 13px; font-weight: 500;
+}
+.tile svg { color: var(--icon); flex: none; }
+.tile:hover { border-color: var(--accent); }
+.tile-sync-label { white-space: pre-line; text-align: center; line-height: 1.25; }
+
+/* Toolbar: tabs left, search right */
+.toolbar { justify-content: space-between; gap: 1rem; }
+.tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+.tab { min-width: 60px; min-height: 30px; padding: 0.3rem 0.7rem; font-size: 14px; }
+.tab.active { border-color: var(--accent); font-weight: 600; }
+.toolbar .search { flex: none; width: min(414px, 100%); min-height: 30px; padding: 0.35rem 0.7rem; }
+
+/* List cards (frame 02) */
+.list { gap: 14px; }
+.card.item {
+  min-height: 104px; display: flex; flex-direction: column;
+  padding: 16px 18px 14px; border-radius: 12px;
+}
+.item-title { font-size: 18px; font-weight: 700; color: var(--text); min-height: 0; }
+.card.item .tags { margin: 10px 0 0; }
+.tag { padding: 0.22rem 0.75rem; font-size: 12px; font-weight: 500; }
+.card-actions { justify-content: flex-end; margin-top: auto; padding-top: 8px; }
+.card-actions button, .file-actions button { min-width: 64px; min-height: 34px; }
+
+/* Settings screen (frame 05) */
+.settings-head {
+  position: relative; display: flex; flex-direction: column;
+  align-items: center; padding-top: 4px;
+}
+.settings-logo { width: 132px; }
+.settings-head-actions {
+  align-self: flex-end; display: flex; gap: 12px; align-items: center;
+  margin-top: -34px;
+}
+.settings-head-actions button { min-height: 40px; }
+.icon-button { display: inline-grid; place-items: center; padding: 0.35rem 0.7rem; }
+.icon-button svg { color: var(--icon); }
+.settings-card { width: min(1029px, 100%); margin: 0 auto; padding: 22px 24px 26px; }
+.settings-title-row { display: flex; align-items: center; gap: 14px; }
+.settings-title-row h2 { font-size: 22px; }
+.back-arrow { width: 35px; height: 35px; min-height: 35px; border-radius: 50%; padding: 0; font-size: 16px; }
+.settings-card h3 { font-size: 18px; }
+.sync-panel h3 { font-size: 18px; }
+.sync-grid label input, .token-row input { min-height: 42px; }
+
+/* Editor (frames 03/04) */
+.editor-fullscreen { padding: 14px clamp(0.6rem, 2.5vw, 36px) 14px; gap: 10px; background: var(--bg); }
+.editor-topbar h2 { font-size: 17px; font-weight: 700; }
+.editor-meta-row label:first-child { font-size: 20px; }
+.editor-meta-row label { font-size: 13px; }
+.editor-meta-row input { min-height: 38px; }
+.editor-title-field { flex: 1.9; }
+.secret-fields label { font-size: 13px; }
+.secret-fields input { min-height: 38px; }
+.rich-editor { border-radius: 16px; background: var(--panel-2); }
+.rich-toolbar {
+  background: var(--panel); border-bottom: 1px solid var(--border);
+  padding: 9px 12px; gap: 4px; border-radius: 16px 16px 0 0;
+}
+.rich-toolbar .tool {
+  min-width: 42px; min-height: 39px; border-radius: 999px;
+  font-size: 15px; padding: 0.3rem 0.55rem;
+  display: inline-grid; place-items: center;
+}
+.rich-toolbar .tool svg { color: var(--icon); }
+.tool-select {
+  min-height: 39px; border-radius: 999px; padding: 0.3rem 0.8rem; font-size: 14px;
+}
+.tool-color { min-height: 39px; border-radius: 999px; padding: 0.2rem 0.6rem; }
+.rich-editor-content { font-size: 16px; padding: 18px 20px; }
+.editor-save-row button { min-width: 96px; min-height: 40px; font-size: 14px; }
+.save-row-spacer { flex: 1; }
+.unsaved-indicator { font-size: 13px; }
+
+@media (max-width: 760px) {
+  .screen-toggle { top: 12px; right: 12px; }
+  .brand-logo { width: 132px; }
+  .tile-row { gap: 12px; }
+  .tile { width: 86px; height: 78px; border-radius: 16px; font-size: 12px; }
+  .tile svg { transform: scale(0.85); }
+  .toolbar { flex-direction: column; align-items: stretch; }
+  .toolbar .search { width: 100%; order: -1; min-height: 38px; }
+  .card.auth { padding: 20px 18px 26px; }
+  .auth-logo { width: min(240px, 68vw); }
+  .settings-head-actions { align-self: center; margin-top: 6px; flex-wrap: wrap; justify-content: center; }
+  .settings-card { padding: 16px 14px 20px; }
+  .card.item { min-height: 0; }
+  .editor-meta-row label:first-child { font-size: 16px; }
+  .rich-editor-content { padding: 12px 14px; }
+}
