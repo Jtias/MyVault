@@ -43,5 +43,5 @@
     "test:unit": "esbuild tests/draft-dirty.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/draft-dirty.test.mjs && node node_modules/.cache/draft-dirty.test.mjs"
   },
   "type": "module",
-  "version": "0.8.6"
+  "version": "0.8.7"
 }

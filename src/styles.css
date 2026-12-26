@@ -1389,3 +1389,11 @@ label input, label textarea, label select { color: var(--text); font-weight: 400
 .storage-fill { height: 100%; background: var(--accent); min-width: 2px; }
 .storage-fill.warn { background: var(--danger); }
 .storage-breakdown, .storage-largest { margin: 8px 0; padding-left: 18px; }
+
+/* ---- rev v01.5: login toggle pinned to viewport corner ---- */
+.auth-screen .screen-toggle {
+  position: fixed; top: 21px; right: 27px; z-index: 50;
+}
+@media (max-width: 760px) {
+  .auth-screen .screen-toggle { top: 12px; right: 12px; }
+}

@@ -486,8 +486,11 @@ export class GitHubSyncClient {
   }
 
   /** Metadata + content for the remote vault file, or null if absent.
-   *  The JSON contents response omits content for larger files, so fall
-   *  back to the raw media type in that case. */
+   *  The JSON contents response only inlines content up to ~1 MB; above
+   *  that GitHub omits it (encoding "none"), so fetch the file through
+   *  the Git Blob API by SHA instead, which returns base64 content for
+   *  files up to 100 MB. The raw media type is not used: what it
+   *  returns for large files is not reliably the file text. */
   async getRemoteFile(withContent: boolean): Promise<RemoteFile | null> {
     const { branch, path } = this.settings;
     const encodedPath = path.split("/").map(encodeURIComponent).join("/");
@@ -520,18 +523,48 @@ export class GitHubSyncClient {
       );
     let text: string | null = null;
     if (withContent) {
-      if (typeof data.content === "string" && data.content.length > 0) {
+      if (
+        typeof data.content === "string" &&
+        data.content.length > 0 &&
+        data.encoding === "base64"
+      ) {
         text = base64ToText(data.content);
-      } else if (size > 0) {
-        const raw = await this.request(url, { method: "GET" }, "application/vnd.github.raw+json");
-        if (!raw.ok)
-          throw apiError(raw.status, raw.headers, await raw.text());
-        text = await raw.text();
-      } else {
-        text = "";
+      }
+      // Inline content is absent (or truncated) once the vault passes
+      // ~1 MB; never validate a partial download as if it were whole.
+      if (text === null || new TextEncoder().encode(text).length !== size) {
+        text = size > 0 ? await this.getBlobText(data.sha, size) : "";
       }
     }
     return { sha: data.sha, size, text };
+  }
+
+  /** Full file text via the Git Blob API (base64), verified against the
+   *  size the Contents API reported so a truncated download is reported
+   *  as a download problem, not as an invalid vault. */
+  private async getBlobText(sha: string, expectedSize: number): Promise<string> {
+    const response = await this.request(
+      this.url(`/git/blobs/${encodeURIComponent(sha)}`),
+      { method: "GET" },
+    );
+    if (!response.ok)
+      throw apiError(response.status, response.headers, await response.text());
+    const data = (await response.json()) as {
+      content?: string;
+      encoding?: string;
+      size?: number;
+    };
+    if (typeof data.content !== "string" || data.encoding !== "base64")
+      throw new GitHubSyncError(
+        "GitHub returned the remote vault in an unexpected format. Local vault was not changed.",
+      );
+    const text = base64ToText(data.content);
+    const bytes = new TextEncoder().encode(text).length;
+    if (bytes !== expectedSize)
+      throw new GitHubSyncError(
+        `Downloaded ${(bytes / 1024).toFixed(1)} KB of the ${(expectedSize / 1024).toFixed(1)} KB remote vault — the download was incomplete. Local vault was not changed. Try syncing again.`,
+      );
+    return text;
   }
 
   /** Modification time of the remote vault file, or null when it cannot
@@ -699,9 +732,11 @@ export interface SyncOutcome {
 function validateRemoteVaultText(text: string): void {
   try {
     parseVaultFile(text);
-  } catch {
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e);
+    const kb = (new TextEncoder().encode(text).length / 1024).toFixed(1);
     throw new GitHubSyncError(
-      "The file downloaded from GitHub is not a valid MyVault vault. Local vault was not changed.",
+      `The file downloaded from GitHub (${kb} KB) is not a valid MyVault vault: ${reason}. Local vault was not changed.`,
     );
   }
 }

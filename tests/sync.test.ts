@@ -93,6 +93,8 @@ interface MockRepo {
   commitMessage?: string;
   /** Previous remote texts, simulating repo commit history. */
   history?: string[];
+  /** Simulate GitHub omitting inline content above ~1 MB. */
+  omitInlineContent?: boolean;
 }
 function mockFetch(repo: MockRepo): typeof fetch {
   return (async (url: string, init: RequestInit = {}) => {
@@ -118,9 +120,26 @@ function mockFetch(repo: MockRepo): typeof fetch {
         },
       ]);
     }
+    if (u.pathname.startsWith("/repos/Jtias/MyVaultSync/git/blobs/")) {
+      if (!repo.file) return json(404, { message: "Not Found" });
+      return json(200, {
+        sha: repo.file.sha,
+        size: new TextEncoder().encode(repo.file.text).length,
+        encoding: "base64",
+        content: textToBase64(repo.file.text),
+      });
+    }
     if (u.pathname === "/repos/Jtias/MyVaultSync/contents/vault.evault.json") {
       if (init.method === "GET") {
         if (!repo.file) return json(404, { message: "Not Found" });
+        if (repo.omitInlineContent)
+          return json(200, {
+            type: "file",
+            sha: repo.file.sha,
+            size: new TextEncoder().encode(repo.file.text).length,
+            encoding: "none",
+            content: "",
+          });
         return json(200, {
           type: "file",
           sha: repo.file.sha,
@@ -219,6 +238,24 @@ async function main() {
     "base64 tolerates GitHub newlines",
     base64ToText(textToBase64("abc").replace(/(.{2})/g, "$1\n")) === "abc",
   );
+
+  // vault over ~1 MB: Contents API omits inline content, Blob API serves it
+  {
+    const largeText = makeVault(9) + " ".repeat(1_151_500);
+    const largeRepo: MockRepo = {
+      isPrivate: true,
+      file: { text: largeText, sha: "sha-large" },
+      counter: 0,
+      failStatus: null,
+      omitInlineContent: true,
+    };
+    const client = new GitHubSyncClient(settings, "test-token", mockFetch(largeRepo));
+    const remote = await client.getRemoteFile(true);
+    check(
+      "large remote vault downloads via Blob API",
+      remote?.text === largeText && remote.size > 1_048_576,
+    );
+  }
 
   // decideSync matrix
   const state: SyncState = {
