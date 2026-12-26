@@ -208,7 +208,7 @@ export default function SyncPanel({
     key: keyof SyncSettings,
     placeholder: string,
   ) => (
-    <label>
+    <label className={`sync-field sync-field-${key}`}>
       {label}
       <input
         value={String(settings[key])}
@@ -223,15 +223,10 @@ export default function SyncPanel({
   return (
     <div className="sync-panel">
       <h3>{compact ? "Restore from GitHub sync" : "GitHub sync (private repo)"}</h3>
-      <p className="muted small">
-        Syncs only the encrypted vault file to a private GitHub repo. Your
-        master password and recovery key never leave this device; the token
-        is sent only to api.github.com. With auto-sync on, changes upload a
-        few seconds after you make them and newer GitHub versions are
-        pulled automatically. If both sides changed, the most recent
-        version wins automatically (the other version is kept as a
-        backup) unless you choose “Ask me” below; timestamps too close
-        to call always ask.
+      <p className="muted small sync-desc">
+        {compact
+          ? "Syncs only the encrypted vault file to a private GitHub repo. Your master password and recovery key never leave this device; the token is sent only to api.github.com."
+          : "Syncs only the encrypted vault file to a private GitHub repo. Master password and recovery key never leave this device."}
       </p>
       {error && <div className="error">{error}</div>}
       {status && <div className="notice">{status}</div>}
@@ -241,7 +236,7 @@ export default function SyncPanel({
         {!compact && field("Branch", "branch", "main")}
         {!compact && field("File path", "path", "vault.evault.json")}
       </div>
-      <label>
+      <label className="sync-token-label">
         Personal access token
         <span className="token-row">
           <input
@@ -256,12 +251,12 @@ export default function SyncPanel({
             }
             onChange={(e) => setTokenInput(e.target.value)}
           />
-          <button type="button" onClick={() => setShowToken(!showToken)}>
+          <button type="button" className="sync-show-token" onClick={() => setShowToken(!showToken)}>
             {showToken ? "Hide" : "Show"}
           </button>
         </span>
       </label>
-      <label className="check">
+      <label className="check sync-remember">
         <input
           type="checkbox"
           checked={settings.rememberToken}
@@ -271,7 +266,7 @@ export default function SyncPanel({
         />
         Remember token on this device
       </label>
-      <label className="check">
+      <label className="check sync-autosync">
         <input
           type="checkbox"
           checked={settings.autoSync}
@@ -279,10 +274,10 @@ export default function SyncPanel({
             setSettings({ ...settings, autoSync: e.target.checked })
           }
         />
-        Auto-sync {settings.autoSync ? "(on)" : "(off — manual only)"}
+        Auto-sync {settings.autoSync ? "(on)" : "(off)"}
       </label>
-      <label>
-        When both sides changed (sync conflict)
+      <label className="sync-conflict-label">
+        When both sides changed
         <select
           value={settings.conflictMode}
           onChange={(e) =>
@@ -298,6 +293,45 @@ export default function SyncPanel({
           <option value="ask">Ask me every time</option>
         </select>
       </label>
+      <div className="row sync-actions-row">
+        <button className="sync-btn sync-btn-save" disabled={busy} onClick={doSaveSettings}>
+          Save settings
+        </button>
+        <button className="sync-btn sync-btn-test" disabled={busy} onClick={doTest}>
+          Test connection
+        </button>
+        {!compact && (
+          <>
+            <button className="primary sync-btn sync-btn-now" disabled={busy} onClick={doSync}>
+              {busy ? "Syncing…" : "Sync now"}
+            </button>
+            <button className="sync-btn sync-btn-push" disabled={busy} onClick={doPush}>
+              Push to GitHub
+            </button>
+          </>
+        )}
+        <button
+          className={compact ? "primary sync-btn sync-btn-pull" : "sync-btn sync-btn-pull"}
+          disabled={busy}
+          onClick={doPull}
+        >
+          {busy ? "Working…" : compact ? "Pull vault from GitHub" : "Pull from GitHub"}
+        </button>
+      </div>
+      <p className="muted small sync-last">
+        {lastSync
+          ? `Last sync: ${new Date(lastSync.lastSyncAt).toLocaleDateString([], { month: "short", day: "numeric" })}, ${new Date(lastSync.lastSyncAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} (${lastSync.lastAction}).` +
+            (lastSync.lastResolution
+              ? ` Last auto-resolution ${new Date(lastSync.lastResolution.at).toLocaleString()}: ${
+                  lastSync.lastResolution.winner === "local"
+                    ? "this device"
+                    : "GitHub"
+                } was newer; losing version kept in ${lastSync.lastResolution.backup}.`
+              : "")
+          : "No successful sync recorded on this device yet."}
+      </p>
+
+      <div className="sync-extras">
       <p className="muted small">
         Most-recent-wins compares when this device last changed the vault
         with when the GitHub version was made. If they are within a
@@ -321,30 +355,14 @@ export default function SyncPanel({
             : "Remembered token is stored in this browser's local storage for this site. Anyone with access to this browser profile could extract it; it can only read/write the sync repo's encrypted vault file."
           : "Token is kept in memory only and cleared when the vault locks or the app closes. You will paste it again next time."}
       </p>
-      <div className="row">
-        <button disabled={busy} onClick={doSaveSettings}>
-          Save settings
-        </button>
-        <button disabled={busy} onClick={doTest}>
-          Test connection
-        </button>
-        {!compact && (
-          <>
-            <button className="primary" disabled={busy} onClick={doSync}>
-              {busy ? "Syncing…" : "Sync now"}
-            </button>
-            <button disabled={busy} onClick={doPush}>
-              Push to GitHub
-            </button>
-          </>
-        )}
-        <button
-          className={compact ? "primary" : undefined}
-          disabled={busy}
-          onClick={doPull}
-        >
-          {busy ? "Working…" : compact ? "Pull vault from GitHub" : "Pull from GitHub"}
-        </button>
+      <p className="muted small" aria-live="polite">
+        {autoStatus.phase === "syncing" && "⟳ "}
+        {autoStatus.message}
+        {autoStatus.nextRetryAt
+          ? ` Next retry ${new Date(autoStatus.nextRetryAt).toLocaleTimeString()}.`
+          : ""}
+      </p>
+        <div className="row">
         <button disabled={busy} onClick={doDisconnect}>
           Clear token / disconnect
         </button>
@@ -353,27 +371,8 @@ export default function SyncPanel({
             Restore previous local vault backup
           </button>
         )}
+        </div>
       </div>
-      <p className="muted small">
-        {lastSync
-          ? `Last sync: ${new Date(lastSync.lastSyncAt).toLocaleString()} (${lastSync.lastAction}).` +
-            (lastSync.lastResolution
-              ? ` Last auto-resolution ${new Date(lastSync.lastResolution.at).toLocaleString()}: ${
-                  lastSync.lastResolution.winner === "local"
-                    ? "this device"
-                    : "GitHub"
-                } was newer; losing version kept in ${lastSync.lastResolution.backup}.`
-              : "")
-          : "No successful sync recorded on this device yet."}
-      </p>
-      <p className="muted small" aria-live="polite">
-        {autoStatus.phase === "syncing" && "⟳ "}
-        {autoStatus.message}
-        {autoStatus.nextRetryAt
-          ? ` Next retry ${new Date(autoStatus.nextRetryAt).toLocaleTimeString()}.`
-          : ""}
-      </p>
-
       {conflictOpen && (
         <div className="modal-overlay">
           <div className="modal card" role="dialog" aria-modal="true">

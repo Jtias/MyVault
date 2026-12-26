@@ -261,7 +261,7 @@ export default function RichEditor(props: RichEditorProps) {
   ) => (
     <button
       type="button"
-      className={active ? "tool active" : "tool"}
+      className={`${active ? "tool active" : "tool"} tool-${title.toLowerCase().replace(/[^a-z]+/g, "-").replace(/^-|-$/g, "")}`}
       title={title}
       disabled={disabled || !editable}
       onMouseDown={(e) => e.preventDefault()}
@@ -295,7 +295,7 @@ export default function RichEditor(props: RichEditorProps) {
       {editable && (
         <div className="rich-toolbar">
           <select
-            className="tool-select"
+            className="tool-select tool-style-select"
             title="Paragraph style"
             value={headingLevel}
             onChange={(e) => {
@@ -313,7 +313,7 @@ export default function RichEditor(props: RichEditorProps) {
             <option value="3">Heading 3</option>
           </select>
           <select
-            className="tool-select"
+            className="tool-select tool-size-select"
             title="Font size"
             value={FONT_SIZES.includes(fontSize) ? fontSize : ""}
             onChange={(e) => {

@@ -109,6 +109,13 @@ type SaveStatus = "" | "saving" | "saved" | "error";
 type PendingExit = "close" | "lock" | null;
 
 const now = () => Math.floor(Date.now() / 1000);
+// Design date format: "2026-12-25, 2:41 PM" (no seconds).
+function formatDate(tsSeconds: number): string {
+  const d = new Date(tsSeconds * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}, ${time}`;
+}
 const parseTags = (s: string) =>
   s.split(",").map((t) => t.trim()).filter(Boolean);
 
@@ -838,7 +845,7 @@ export default function App() {
           <img className="auth-logo" src={myVaultLogo} alt="MyVault" />
           <p className="muted auth-intro">
             {isSetup
-              ? "Create your vault. Everything is encrypted on this device with your master password. No account is required; optional GitHub sync stores only the encrypted file."
+              ? "Create your vault. Everything is encrypted on this device with your master password. No account is required"
               : "Enter your master password to unlock. Decryption happens only on this device."}
           </p>
           {error && <div className="error">{error}</div>}
@@ -896,7 +903,7 @@ export default function App() {
             </button>
           )}
           <button
-            className="link"
+            className="link auth-link-import"
             onClick={() =>
               run(async () => {
                 if (
@@ -915,12 +922,12 @@ export default function App() {
             Import encrypted backup…
           </button>
           <button
-            className="link"
+            className="link auth-link-restore"
             onClick={() => setShowSyncRestore(!showSyncRestore)}
           >
             {showSyncRestore
               ? "Hide GitHub sync restore"
-              : "Restore from GitHub sync… (beta)"}
+              : "Restore from GitHub…(beta)"}
           </button>
           {showSyncRestore && (
             <SyncPanel
@@ -934,11 +941,6 @@ export default function App() {
             />
           )}
           {notice && <div className="notice">{notice}</div>}
-          <p className="muted small">
-            {backend.isDesktop
-              ? "Desktop app — vault stored locally in your app data folder."
-              : "Web/PWA — vault stored encrypted in this browser (IndexedDB). Export a backup regularly; clearing site data deletes it."}
-          </p>
         </div>
       </div>
     );
@@ -1000,13 +1002,13 @@ export default function App() {
   );
 
   const fileCard = (item: FileItem) => (
-    <article key={item.id} className="card item">
+    <article key={item.id} className="card item item-file">
       <div className="item-head">
         <strong>
           {mimeIcon(item.mime, item.name)} {item.name}
         </strong>
         <span className="muted small">
-          {new Date(item.updated_at * 1000).toLocaleString()}
+          {formatDate(item.updated_at)}
         </span>
       </div>
       {item.tags.length > 0 && (
@@ -1039,24 +1041,24 @@ export default function App() {
         <div className="screen-toggle">{themeToggle}</div>
         <img className="brand-logo" src={myVaultLogo} alt="MyVault" />
         <nav className="tile-row" aria-label="Vault actions">
-          <button className="tile" onClick={() => openDraft(blankNote())}>
-            <NoteIcon size={44} />
+          <button className="tile tile-note" onClick={() => openDraft(blankNote())}>
+            <NoteIcon size={43.78} />
             <span>New Note</span>
           </button>
-          <button className="tile" onClick={() => openDraft(blankSecret())}>
-            <SecretIcon size={53} />
+          <button className="tile tile-secret" onClick={() => openDraft(blankSecret())}>
+            <SecretIcon size={52.98} />
             <span>Locked Item</span>
           </button>
-          <button className="tile" onClick={() => setFilter("file")}>
-            <UploadIcon size={39} />
+          <button className="tile tile-upload" onClick={() => setFilter("file")}>
+            <UploadIcon size={38.9} />
             <span>Upload</span>
           </button>
           <button
-            className="tile"
+            className="tile tile-sync"
             title={autoStatus.message}
             onClick={() => setShowSettings(true)}
           >
-            <SyncIcon size={53} />
+            <SyncIcon size={53.2} />
             <span className="tile-sync-label">
               {autoStatus.phase === "syncing"
                 ? "Syncing…"
@@ -1077,12 +1079,12 @@ export default function App() {
                             : "Sync: manual"}
             </span>
           </button>
-          <button className="tile" onClick={() => setShowSettings(true)}>
-            <SettingsIcon size={51} />
+          <button className="tile tile-settings" onClick={() => setShowSettings(true)}>
+            <SettingsIcon size={51.3} />
             <span>Settings</span>
           </button>
-          <button className="tile" onClick={requestLock}>
-            <LockIcon size={47} />
+          <button className="tile tile-exit" onClick={requestLock}>
+            <LockIcon size={46.7} />
             <span>Exit</span>
           </button>
         </nav>
@@ -1113,7 +1115,7 @@ export default function App() {
             </button>
             <button onClick={() => setShowSettings(false)}>Settings</button>
             <button className="icon-button" onClick={requestLock} aria-label="Lock" title="Lock">
-              <LockIcon size={26} />
+              <LockIcon size={26.2} />
             </button>
           </div>
         </header>
@@ -1122,8 +1124,9 @@ export default function App() {
             <button className="back-arrow" onClick={() => setShowSettings(false)} aria-label="Back to list" title="Back to list">⬅</button>
             <h2>Settings</h2>
           </div>
-          <div className="row">
+          <div className="row settings-backup-row">
             <button
+              className="settings-export"
               onClick={() =>
                 run(async () => {
                   await backend.exportBackup();
@@ -1134,6 +1137,7 @@ export default function App() {
               Export encrypted backup
             </button>
             <button
+              className="settings-import"
               onClick={() =>
                 run(async () => {
                   if (
@@ -1149,7 +1153,7 @@ export default function App() {
                 })
               }
             >
-              Import encrypted backup (replaces current vault)
+              Import encrypted backup
             </button>
           </div>
           <SyncPanel
@@ -1159,6 +1163,7 @@ export default function App() {
                 flash("Vault pulled from GitHub. Unlock with your master password.");
             }}
           />
+          <div className="settings-extras">
           <h3>Change master password</h3>
           <div className="row">
             <input
@@ -1192,6 +1197,7 @@ export default function App() {
             the browser/OS allows it. Files up to 100 MB each, encrypted
             like everything else.
           </p>
+          </div>
         </section>
         </>
       )}
@@ -1262,7 +1268,7 @@ export default function App() {
                     {item.title}
                   </button>
                   <span className="muted small">
-                    {new Date(item.updated_at * 1000).toLocaleString()}
+                    {formatDate(item.updated_at)}
                   </span>
                 </div>
                 {item.tags.length > 0 && (
@@ -1299,7 +1305,7 @@ export default function App() {
         )}
 
         {draft && (
-          <section className="card editor editor-fullscreen" aria-label={draft.kind === "note" ? "Note editor" : "Secret editor"}>
+          <section className={`card editor editor-fullscreen editor-${draft.kind}`} aria-label={draft.kind === "note" ? "Note editor" : "Secret editor"}>
             <div className="editor-topbar">
               <button className="back-button" onClick={closeDraft}>
                 ← Back to list
@@ -1309,7 +1315,7 @@ export default function App() {
                   `${items.some((i) => i.id === draft.id) ? "Edit" : "New"} ${draft.kind === "note" ? "note" : "locked item"}`}
               </h2>
               <span
-                className={draftDirty ? "unsaved-indicator" : "muted small"}
+                className={draftDirty ? "unsaved-indicator topbar-unsaved" : "muted small topbar-unsaved"}
                 aria-live="polite"
               >
                 {saveStatus === "saving"
@@ -1322,7 +1328,7 @@ export default function App() {
                         ? `Saved ${new Date(savedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✓`
                         : "Saved ✓"}
               </span>
-              <span className="muted small sync-indicator" title={autoStatus.message}>
+              <span className="muted small sync-indicator topbar-synced" title={autoStatus.message}>
                 {autoStatus.phase === "syncing"
                   ? "⟳ Syncing…"
                   : autoStatus.phase === "idle" && autoStatus.lastSuccessAt
@@ -1330,9 +1336,6 @@ export default function App() {
                     : ""}
               </span>
               {themeToggle}
-              <button className="icon-button" onClick={requestLock} aria-label="Lock" title="Lock">
-                <LockIcon size={24} />
-              </button>
             </div>
             <div className="editor-meta-row">
               <label className="editor-title-field">
@@ -1358,13 +1361,6 @@ export default function App() {
               <>
               <div className="secret-fields">
                 <label>
-                  Website / service
-                  <input
-                    value={draft.website}
-                    onChange={(e) => setDraft({ ...draft, website: e.target.value })}
-                  />
-                </label>
-                <label>
                   Username
                   <input
                     autoComplete="off" spellCheck={false}
@@ -1382,42 +1378,34 @@ export default function App() {
                     onChange={(e) => setDraft({ ...draft, password: e.target.value })}
                   />
                 </label>
+                <label>
+                  Website
+                  <input
+                    value={draft.website}
+                    onChange={(e) => setDraft({ ...draft, website: e.target.value })}
+                  />
+                </label>
+              </div>
                 <div className="row secret-actions">
-                  <button onClick={() => setShowSecretPassword(!showSecretPassword)}>
-                    {showSecretPassword ? "Hide password" : "Show password"}
+                  <button className="secret-show" onClick={() => setShowSecretPassword(!showSecretPassword)}>
+                    {showSecretPassword ? "Hide" : "Show"}
                   </button>
-                </div>
-                <div className="row secret-actions">
                   <button
+                    className="secret-copy-user"
                     onClick={() => copyWithTimeout(draft.username, "Username")}
                     disabled={!draft.username}
                   >
                     Copy username
                   </button>
                   <button
+                    className="secret-copy-pass"
                     onClick={() => copyWithTimeout(draft.password, "Password")}
                     disabled={!draft.password}
                   >
                     Copy password
                   </button>
-                </div>
-              </div>
-                <div className="row secret-actions">
-                  <label className="inline">
-                    Length
-                    <input
-                      type="number" min={8} max={64} value={genLen}
-                      onChange={(e) => setGenLen(Number(e.target.value))}
-                    />
-                  </label>
-                  <label className="check inline">
-                    <input
-                      type="checkbox" checked={genSymbols}
-                      onChange={(e) => setGenSymbols(e.target.checked)}
-                    />
-                    Symbols
-                  </label>
                   <button
+                    className="secret-generate"
                     onClick={() =>
                       run(async () => {
                         const pw = await backend.generatePassword(genLen, genSymbols);
@@ -1429,8 +1417,22 @@ export default function App() {
                       })
                     }
                   >
-                    Generate password
+                    Generate
                   </button>
+                  <label className="inline secret-gen-options">
+                    Length
+                    <input
+                      type="number" min={8} max={64} value={genLen}
+                      onChange={(e) => setGenLen(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="check inline secret-gen-options">
+                    <input
+                      type="checkbox" checked={genSymbols}
+                      onChange={(e) => setGenSymbols(e.target.checked)}
+                    />
+                    Symbols
+                  </label>
                 </div>
                 <div className="editor-body-field">
                   <RichEditor
@@ -1487,13 +1489,12 @@ export default function App() {
               </button>
               <span className={draftDirty ? "unsaved-indicator" : "muted small"}>
                 {draftDirty
-                  ? "Unsaved changes — not synced until you save"
+                  ? "● Unsaved changes"
                   : savedAt
                     ? `Saved ${new Date(savedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
                     : ""}
               </span>
               <span className="save-row-spacer" />
-              <button onClick={closeDraft}>← Back to list</button>
               <button className="danger" onClick={() => remove(draft)}>Delete</button>
             </div>
           </section>
@@ -1663,7 +1664,8 @@ function AttachmentsPanel({
   return (
     <details className="attachments" open={files.length > 0}>
       <summary className="field-label attachments-summary">
-        Attachments{files.length > 0 ? ` (${files.length})` : ""}
+        <span>▸ Attachments{files.length > 0 ? ` (${files.length})` : ""}</span>
+        <span className="attachments-drop-text">Drop files here or choose files</span>
       </summary>
       {files.length === 0 && (
         <p className="muted small">No attachments yet.</p>

@@ -675,3 +675,297 @@ label input, label textarea, label select { color: var(--text); font-weight: 400
   .editor-meta-row label:first-child { font-size: 16px; }
   .rich-editor-content { padding: 12px 14px; }
 }
+
+/* ---- rev v01.1: pixel-perfect at 1440x900 reference ----
+   Exact x/y/w/h from Junan's Figma file (document.json). The layout
+   stage is 1440px wide (centred on wider screens); below 1200px the
+   responsive layout above takes over. */
+:root { --switch-track: #6b7280; --switch-knob: #ffffff; }
+:root[data-theme="light"] { --switch-track: #6b7280; --switch-knob: #ffffff; }
+.theme-switch { border: none; }
+.theme-switch-knob { top: 2px; box-shadow: none; }
+.theme-switch.dark .theme-switch-knob { left: 26px; }
+.theme-switch.light .theme-switch-knob { left: 2px; }
+.theme-switch-icon.sun { color: #ffffff; }
+.theme-switch-icon.moon { color: #ffffff; }
+.theme-switch.dark .theme-switch-icon.moon { color: #6b7280; }
+.theme-switch.light .theme-switch-icon.sun { color: #6b7280; }
+.rich-editor-scroll { scrollbar-width: thin; scrollbar-color: var(--muted) var(--border); }
+.rich-editor-scroll::-webkit-scrollbar { width: 5px; }
+.rich-editor-scroll::-webkit-scrollbar-track { background: var(--border); border-radius: 2.5px; }
+.rich-editor-scroll::-webkit-scrollbar-thumb { background: var(--muted); border-radius: 2.5px; }
+
+@media (min-width: 1200px) {
+  .layout { width: min(1440px, 100%); max-width: 1440px; margin: 0 auto; padding: 0; gap: 0; }
+  .layout.editor-open { width: 100%; max-width: none; }
+
+  /* Home (frame 02) */
+  .home-head { height: 238.2px; padding: 0; display: block; }
+  .home-head .screen-toggle { top: 21px; right: 27px; }
+  .home-head .brand-logo {
+    position: absolute; left: 630.1px; top: 16px;
+    width: 179.7px; height: 145.4px; object-fit: cover;
+  }
+  .tile-row {
+    position: absolute; left: 365.5px; top: 153.8px;
+    display: flex; gap: 0; flex-wrap: nowrap; justify-content: flex-start;
+  }
+  .tile {
+    position: relative; width: 99.7px; height: 84.4px; border-radius: 18.93px;
+    padding: 0; display: block; flex: none;
+  }
+  .tile-secret { margin-left: 24.4px; }
+  .tile-upload { margin-left: 31px; }
+  .tile-sync { margin-left: 12.2px; }
+  .tile-settings { margin-left: 21.6px; }
+  .tile-exit { margin-left: 21.6px; }
+  .tile svg { position: absolute; }
+  .tile-note svg { left: 31.7px; top: 11.2px; }
+  .tile-secret svg { left: 23.4px; top: 10.2px; }
+  .tile-upload svg { left: 29.8px; top: 12.2px; }
+  .tile-sync svg { left: 21.8px; top: 12.2px; }
+  .tile-settings svg { left: 24px; top: 14.2px; }
+  .tile-exit svg { left: 26.5px; top: 14.2px; }
+  .tile > span {
+    position: absolute; left: 0; right: 0; top: 61.8px;
+    text-align: center; font-size: 13px; font-weight: 500; line-height: 16px;
+  }
+  .tile > span.tile-sync-label { top: 51.2px; line-height: 13.3px; }
+  .toolbar {
+    position: relative; margin: 17.8px 0 0 170px; width: 1100px; height: 30px;
+    display: block;
+  }
+  .tabs { display: flex; gap: 8px; }
+  .tab { width: 60px; min-width: 60px; height: 30px; min-height: 30px; padding: 0; border-radius: 8px; font-size: 14px; }
+  .tabs .tab:nth-child(4) { margin-left: 1px; }
+  .toolbar .search {
+    position: absolute; right: 0; top: 0; width: 414px; height: 30px;
+    min-height: 30px; padding: 0 0 0 5.3px; border-radius: 8px; font-size: 14px;
+  }
+  .columns { display: block; }
+  .list { margin: 18px 0 24px 170px; width: 1100px; gap: 14px; }
+  .card.item {
+    position: relative; width: 1100px; height: 104px; min-height: 104px;
+    padding: 0; border-radius: 12px; display: block;
+  }
+  .card.item.item-file { height: auto; min-height: 104px; padding: 16px 18px 14px; }
+  .card.item .item-head { display: block; }
+  .card.item .item-title {
+    position: absolute; left: 18px; top: 16.5px; font-size: 18px;
+    font-weight: 700; line-height: 22px; padding: 0;
+  }
+  .card.item .item-head .muted {
+    position: absolute; right: 18px; top: 20.1px; font-size: 12px; line-height: 15px;
+  }
+  .card.item .tags { position: absolute; left: 18px; top: 48px; margin: 0; gap: 6px; }
+  .tag {
+    height: 24px; border-radius: 12px; padding: 0 12px; font-size: 12px;
+    font-weight: 500; display: inline-flex; align-items: center;
+  }
+  .card-actions {
+    position: absolute; right: 14px; bottom: 12px; margin: 0; padding: 0;
+    display: flex; gap: 8px;
+  }
+  .card-actions button { width: 64px; min-width: 64px; height: 34px; min-height: 34px; padding: 0; border-radius: 8px; font-size: 13px; }
+
+  /* Auth (frame 01) */
+  .auth-screen {
+    display: block; width: min(1440px, 100%); margin: 0 auto;
+    min-height: max(100vh, 900px); padding: 0; position: relative;
+  }
+  .auth-screen .screen-toggle { top: 22px; right: 34px; }
+  .card.auth {
+    position: absolute; left: 381.8px; top: 104.5px;
+    width: 676.5px; height: 691px; padding: 26.5px 37.7px 0;
+    gap: 0; border-radius: 12px;
+  }
+  .auth-logo {
+    width: 320px; height: 288px; object-fit: cover; margin: 0 auto; flex: none;
+  }
+  .auth-intro {
+    width: 327px; max-width: 327px; margin: -17.6px auto 0;
+    font-size: 14px; line-height: 20.6px; text-align: center;
+  }
+  .card.auth > label { margin-top: 8.3px; gap: 7.3px; font-size: 13px; }
+  .card.auth > label + label { margin-top: 14.9px; }
+  .card.auth label input { height: 47.1px; min-height: 47.1px; padding: 0 0 0 18.9px; border-radius: 8px; }
+  .card.auth button.primary {
+    height: 49.4px; min-height: 49.4px; margin-top: 29.1px;
+    border-radius: 8px; font-size: 15px; font-weight: 600; flex: none;
+  }
+  .card.auth button.link { align-self: center; font-size: 14px; font-weight: 500; line-height: 17px; padding: 0; }
+  .card.auth .auth-link-import { margin-top: 15.7px; }
+  .card.auth .auth-link-restore { margin-top: 16.7px; }
+
+  /* Settings (frame 05) */
+  .settings-head { height: 137px; padding: 0; display: block; }
+  .settings-head .screen-toggle { top: 21px; right: 33px; }
+  .settings-logo {
+    position: absolute; left: 654px; top: 4.5px;
+    width: 132px; height: 132.5px; object-fit: fill;
+  }
+  .settings-head-actions {
+    position: absolute; left: 929px; top: 85px; margin: 0;
+    display: flex; gap: 0; align-items: flex-start;
+  }
+  .settings-head-actions .sync-indicator { width: 150px; height: 40px; min-height: 40px; padding: 0; border-radius: 8px; font-size: 13px; }
+  .settings-head-actions > button:nth-child(2) { width: 88px; height: 40px; min-height: 40px; margin-left: 8px; padding: 0; border-radius: 8px; font-size: 13px; }
+  .settings-head-actions .icon-button {
+    width: 61px; height: 39px; min-height: 39px; margin-left: 12px;
+    padding: 0; border-radius: 8px; position: relative;
+  }
+  .settings-head-actions .icon-button svg { position: absolute; left: 17.4px; top: 7.5px; }
+  .settings-card {
+    margin: 0 0 0 219.5px; width: 1029px; height: 699px;
+    padding: 7px 24.5px 0; border-radius: 12px; overflow: visible;
+  }
+  .settings-title-row { gap: 0; height: 35.2px; }
+  .back-arrow { width: 35px; height: 35.2px; min-height: 35.2px; margin-left: -2.5px; border-radius: 50%; font-size: 20px; }
+  .settings-title-row h2 { margin: 0 0 0 17px; font-size: 22px; line-height: 27px; }
+  .settings-backup-row { margin-top: 10.6px; display: flex; gap: 0; flex-wrap: nowrap; }
+  .settings-export { width: 257.2px; height: 41.6px; min-height: 41.6px; padding: 0; border-radius: 8px; font-size: 13px; }
+  .settings-import { width: 306.2px; height: 41.6px; min-height: 41.6px; margin-left: 12.3px; padding: 0; border-radius: 8px; font-size: 13px; }
+  .sync-panel { margin-top: 7px; gap: 0; }
+  .sync-panel h3 { font-size: 18px; line-height: 22px; margin: 0; }
+  .sync-desc { width: 687px; margin: 11.7px 0 0; font-size: 13px; line-height: 19.7px; }
+  .sync-grid {
+    margin-top: 8.7px; display: grid; grid-template-columns: 482.7px 482.7px;
+    column-gap: 14.7px; row-gap: 19px;
+  }
+  .sync-panel label { gap: 6.7px; font-size: 13px; }
+  .sync-grid label input { height: 41.6px; min-height: 41.6px; padding: 0 0 0 14.7px; border-radius: 8px; }
+  .sync-token-label { margin-top: 18.8px; }
+  .token-row { display: flex; gap: 12.2px; }
+  .token-row input { width: 869.8px; flex: none; height: 41.6px; min-height: 41.6px; padding: 0 0 0 14.7px; border-radius: 8px; }
+  .sync-show-token { width: 98px; height: 41.6px; min-height: 41.6px; padding: 0; border-radius: 8px; font-size: 13px; }
+  .sync-remember { margin-top: 17.9px; font-size: 14px; line-height: 17px; }
+  .sync-autosync { margin-top: 13.6px; font-size: 14px; line-height: 17px; }
+  .sync-conflict-label { margin-top: 14.6px; gap: 6.7px; font-weight: 600; }
+  .sync-conflict-label select { width: 980px; height: 43.8px; min-height: 43.8px; padding: 0 0 0 14.7px; border-radius: 8px; }
+  .sync-actions-row { margin-top: 19.6px; display: flex; gap: 0; flex-wrap: nowrap; }
+  .sync-btn { height: 43.8px; min-height: 43.8px; padding: 0; border-radius: 8px; font-size: 13px; flex: none; }
+  .sync-btn-save { width: 159.2px; }
+  .sync-btn-test { width: 183.8px; margin-left: 9.9px; }
+  .sync-btn-now { width: 134.8px; margin-left: 9.7px; }
+  .sync-btn-push { width: 171.5px; margin-left: 9.7px; }
+  .sync-btn-pull { width: 183.8px; margin-left: 9.8px; }
+  .sync-last { margin: 14.5px 0 0; font-size: 13px; line-height: 16px; }
+  .sync-extras { margin-top: 40px; width: 980px; }
+  .settings-extras { margin-top: 24px; width: 980px; }
+
+  /* Editors (frames 03/04) */
+  .editor-fullscreen { padding: 14px 36px 40px; gap: 0; }
+  .editor-secret { padding-top: 10px; }
+  .editor-topbar { position: relative; height: 36px; display: block; }
+  .editor-note .editor-topbar { width: 1364px; }
+  .editor-secret .editor-topbar { width: 1368px; }
+  .back-button {
+    position: absolute; left: 0; top: 0; height: 36px; min-height: 36px;
+    padding: 0; border-radius: 8px; font-size: 13px; font-weight: 500;
+  }
+  .editor-note .back-button { width: 113.3px; }
+  .editor-secret .back-button { width: 104.1px; }
+  .editor-topbar h2 {
+    position: absolute; top: 7.5px; font-size: 17px; font-weight: 700; line-height: 21px;
+  }
+  .editor-note .editor-topbar h2 { left: 139px; }
+  .editor-secret .editor-topbar h2 { left: 130px; top: 7.5px; }
+  .topbar-unsaved { position: absolute; top: 12.5px; font-size: 13px; line-height: 16px; }
+  .editor-note .topbar-unsaved { left: 1012px; }
+  .editor-secret .topbar-unsaved { left: 1031px; top: 12.1px; }
+  .topbar-synced { position: absolute; top: 13.5px; font-size: 12px; font-weight: 600; line-height: 15px; }
+  .editor-note .topbar-synced { left: 1164px; }
+  .editor-secret .topbar-synced { left: 1179px; top: 12.1px; }
+  .editor-topbar .theme-switch { position: absolute; top: 1px; }
+  .editor-note .editor-topbar .theme-switch { left: 1306px; }
+  .editor-secret .editor-topbar .theme-switch { left: 1310px; top: 1px; }
+  .editor-meta-row { display: flex; gap: 0; margin-top: 5px; }
+  .editor-secret .editor-meta-row { margin-top: 8px; }
+  .editor-title-field { flex: none; }
+  .editor-note .editor-title-field { width: 875.5px; }
+  .editor-secret .editor-title-field { width: 909.3px; }
+  .editor-meta-row label { gap: 0; }
+  .editor-title-field { font-size: 20px; font-weight: 500; line-height: 21px; }
+  .editor-note .editor-title-field { text-indent: 20px; }
+  .editor-secret .editor-title-field { text-indent: 14px; line-height: 24px; }
+  .editor-title-field input { text-indent: 0; margin-top: 7px; }
+  .editor-secret .editor-title-field input { margin-top: 4.2px; }
+  .editor-tags-field { flex: none; font-size: 13px; line-height: 16px; }
+  .editor-note .editor-tags-field { width: 465.1px; margin-left: 27.4px; padding-top: 7.3px; }
+  .editor-secret .editor-tags-field { width: 453px; margin-left: 11.7px; padding-top: 5px; }
+  .editor-tags-field input { margin-top: 4.7px; }
+  .editor-secret .editor-tags-field input { margin-top: 6.4px; }
+  .editor-meta-row input { height: 38px; min-height: 38px; padding: 0 0 0 12px; border-radius: 8px; }
+  .secret-fields {
+    margin-top: 9.8px; display: grid;
+    grid-template-columns: 450.7px 450.7px 456.7px; column-gap: 8px; row-gap: 0;
+  }
+  .secret-fields label { gap: 4.7px; font-size: 13px; line-height: 16px; }
+  .secret-fields input { height: 38px; min-height: 38px; padding: 0 0 0 12px; border-radius: 8px; }
+  .row.secret-actions { margin-top: 9.3px; display: flex; gap: 0; flex-wrap: nowrap; align-items: center; }
+  .secret-actions button { height: 34px; min-height: 34px; padding: 0; border-radius: 8px; font-size: 13px; flex: none; }
+  .secret-show { width: 86px; }
+  .secret-copy-user { width: 132px; margin-left: 8px; }
+  .secret-copy-pass { width: 126px; margin-left: 8px; }
+  .secret-generate { width: 96px; margin-left: 8px; }
+  .secret-gen-options { margin-left: 16px; }
+  .editor-body-field { flex: none; }
+  .editor-note .editor-body-field { margin-top: 13px; }
+  .editor-secret .editor-body-field { margin-top: 9px; }
+  .editor-fullscreen .rich-editor { width: 1368px; border-radius: 16px; display: flex; flex-direction: column; }
+  .editor-note .rich-editor { height: 648px; }
+  .editor-secret .rich-editor { height: 539px; }
+  .rich-toolbar {
+    flex: none; display: flex; flex-wrap: nowrap; gap: 3.9px; align-items: flex-start;
+    border-bottom: none; background: var(--panel);
+  }
+  .editor-note .rich-toolbar { width: 1342px; height: 51px; margin: 9px 12px 0; padding: 5.9px 14px; border-radius: 12px; }
+  .editor-secret .rich-toolbar { width: 1342px; height: 54.5px; margin: 8.6px 13px 0; padding: 6.2px 14px; border-radius: 12px; }
+  .rich-toolbar .tool, .tool-select, .tool-color {
+    flex: none; padding: 0; border-radius: 19.62px; font-size: 14px; font-weight: 500;
+    display: inline-grid; place-items: center;
+  }
+  .editor-note .rich-toolbar .tool, .editor-note .tool-select, .editor-note .tool-color { height: 39.2px; min-height: 39.2px; }
+  .editor-secret .rich-toolbar .tool, .editor-secret .tool-select, .editor-secret .tool-color { height: 42px; min-height: 42px; }
+  .tool-style-select { width: 91.9px; }
+  .tool-size-select { width: 64px; }
+  .tool-sep { width: 1px; flex: none; align-self: stretch; margin: 0 6.6px; }
+  .rich-toolbar .tool { width: 42px; min-width: 42px; }
+  .tool-bold-ctrl-b, .tool-italic-ctrl-i, .tool-underline-ctrl-u, .tool-strikethrough { width: 40px; min-width: 40px; }
+  .tool-clear-text-colour, .tool-clear-highlight, .tool-color { width: 44px; min-width: 44px; }
+  .tool-code-block { width: 46px; min-width: 46px; }
+  .tool-insert-image { width: 41px; min-width: 41px; }
+  .editor-note .tool-insert-image { height: 41px; }
+  .editor-secret .tool-insert-image { height: 43.8px; }
+  .tool-color { position: relative; }
+  .tool-color input[type="color"] {
+    position: absolute; left: 10px; bottom: 2px; width: 24px; height: 7px;
+    padding: 0; border: none; background: none;
+  }
+  .rich-editor-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+  .editor-note .rich-editor-content { padding: 20px 18px 18px; font-size: 16px; }
+  .editor-secret .rich-editor-content { padding: 25.9px 24px 18px; font-size: 16px; }
+  .editor-fullscreen .attachments { margin-top: 12.4px; flex: none; }
+  .editor-secret .attachments { margin-top: 14.4px; }
+  .attachments-summary {
+    position: relative; height: 17px; padding: 0; font-size: 14px;
+    font-weight: 600; line-height: 17px; list-style: none;
+  }
+  .attachments-drop-text {
+    position: absolute; left: 170px; top: 1.7px;
+    font-size: 12px; font-weight: 400; color: var(--muted);
+  }
+  .editor-save-row { position: relative; height: 40px; margin-top: 8.6px; display: block; }
+  .editor-save-row .primary {
+    position: absolute; left: 0; top: 0; width: 96px; min-width: 96px;
+    height: 40px; min-height: 40px; padding: 0; border-radius: 8px; font-size: 14px;
+  }
+  .editor-save-row .unsaved-indicator, .editor-save-row .muted {
+    position: absolute; left: 110px; top: 13.3px; font-size: 13px; line-height: 16px;
+  }
+  .editor-save-row .danger {
+    position: absolute; right: 0; top: 0; width: 96px; min-width: 96px;
+    height: 40px; min-height: 40px; padding: 0; border-radius: 8px; font-size: 14px;
+  }
+  .save-row-spacer { display: none; }
+}
