@@ -348,7 +348,6 @@ fn change_password(
     persist_or_lock(&app, &mut guard)
 }
 
-#[tauri::command]
 /// Re-wrap the vault key under a fresh recovery key (master password
 /// required). Returns the new key to show once. If persisting fails,
 /// the previous wrap is restored so the saved file and memory agree
@@ -375,6 +374,7 @@ fn regenerate_recovery_key(
     Ok(recovery)
 }
 
+#[tauri::command]
 fn generate(length: usize, symbols: bool) -> String {
     generate_password(length.clamp(8, 128), symbols)
 }
