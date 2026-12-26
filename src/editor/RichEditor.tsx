@@ -74,6 +74,11 @@ export function sanitizeDocAttrs(node: unknown): unknown {
           continue; // link/node attrs that could override safe defaults
         } else if (ak === "href") {
           if (typeof av === "string" && ALLOWED_LINK.test(av)) attrs[ak] = av;
+        } else if (ak === "layout") {
+          if (av === "block" || av === "float" || av === "wrap") attrs[ak] = av;
+        } else if (ak === "x" || ak === "y") {
+          if (typeof av === "number" && av >= 0 && av <= 10000) attrs[ak] = av;
+          else if (av === null) attrs[ak] = null;
         } else if (ak === "width") {
           if (typeof av === "number" && av > 0 && av <= 4000) attrs[ak] = av;
           else if (av === null) attrs[ak] = null;
@@ -329,20 +334,25 @@ export default function RichEditor(props: RichEditorProps) {
             ))}
           </select>
           <span className="tool-sep" />
-          {btn("B", "Bold (Ctrl+B)", editor.isActive("bold"), () =>
+          {btn(<span className="tool-glyph glyph-bold">B</span>, "Bold (Ctrl+B)", editor.isActive("bold"), () =>
             chain().toggleBold().run(),
           )}
-          {btn("I", "Italic (Ctrl+I)", editor.isActive("italic"), () =>
+          {btn(<span className="tool-glyph glyph-italic">I</span>, "Italic (Ctrl+I)", editor.isActive("italic"), () =>
             chain().toggleItalic().run(),
           )}
-          {btn("U", "Underline (Ctrl+U)", editor.isActive("underline"), () =>
+          {btn(<span className="tool-glyph glyph-underline">U</span>, "Underline (Ctrl+U)", editor.isActive("underline"), () =>
             chain().toggleUnderline().run(),
           )}
-          {btn("S", "Strikethrough", editor.isActive("strike"), () =>
+          {btn(<span className="tool-glyph glyph-strike">S</span>, "Strikethrough", editor.isActive("strike"), () =>
             chain().toggleStrike().run(),
           )}
           <label className="tool-color" title="Text colour">
-            A
+            <span className="tool-color-letter">A</span>
+            <span
+              className="tool-color-bar"
+              style={{ background: textColor }}
+              aria-hidden="true"
+            />
             <input
               type="color"
               value={textColor}
@@ -352,11 +362,16 @@ export default function RichEditor(props: RichEditorProps) {
               }}
             />
           </label>
-          {btn("A✕", "Clear text colour", false, () =>
+          {btn(<span className="tool-glyph glyph-small">A✕</span>, "Clear text colour", false, () =>
             chain().unsetColor().run(),
           )}
           <label className="tool-color highlight" title="Highlight colour">
-            H
+            <span className="tool-color-letter">H</span>
+            <span
+              className="tool-color-bar"
+              style={{ background: highlightColor }}
+              aria-hidden="true"
+            />
             <input
               type="color"
               value={highlightColor}
@@ -366,50 +381,50 @@ export default function RichEditor(props: RichEditorProps) {
               }}
             />
           </label>
-          {btn("H✕", "Clear highlight", editor.isActive("highlight"), () =>
+          {btn(<span className="tool-glyph glyph-small">H✕</span>, "Clear highlight", editor.isActive("highlight"), () =>
             chain().unsetHighlight().run(),
           )}
           <span className="tool-sep" />
-          {btn("⬅", "Align left", editor.isActive({ textAlign: "left" }), () =>
+          {btn(<span className="tool-glyph">⬅</span>, "Align left", editor.isActive({ textAlign: "left" }), () =>
             chain().setTextAlign("left").run(),
           )}
           {btn(
-            "⬌",
+            <span className="tool-glyph">⬌</span>,
             "Align centre",
             editor.isActive({ textAlign: "center" }),
             () => chain().setTextAlign("center").run(),
           )}
-          {btn("➡", "Align right", editor.isActive({ textAlign: "right" }), () =>
+          {btn(<span className="tool-glyph">➡</span>, "Align right", editor.isActive({ textAlign: "right" }), () =>
             chain().setTextAlign("right").run(),
           )}
           {btn(
-            "☰",
+            <span className="tool-glyph">☰</span>,
             "Justify",
             editor.isActive({ textAlign: "justify" }),
             () => chain().setTextAlign("justify").run(),
           )}
           <span className="tool-sep" />
-          {btn("•≡", "Bullet list", editor.isActive("bulletList"), () =>
+          {btn(<span className="tool-glyph">•≡</span>, "Bullet list", editor.isActive("bulletList"), () =>
             chain().toggleBulletList().run(),
           )}
-          {btn("1≡", "Numbered list", editor.isActive("orderedList"), () =>
+          {btn(<span className="tool-glyph">1≡</span>, "Numbered list", editor.isActive("orderedList"), () =>
             chain().toggleOrderedList().run(),
           )}
-          {btn("☑", "Task list", editor.isActive("taskList"), () =>
+          {btn(<span className="tool-glyph">☑</span>, "Task list", editor.isActive("taskList"), () =>
             chain().toggleTaskList().run(),
           )}
-          {btn("❝", "Blockquote", editor.isActive("blockquote"), () =>
+          {btn(<span className="tool-glyph glyph-quote">❝</span>, "Blockquote", editor.isActive("blockquote"), () =>
             chain().toggleBlockquote().run(),
           )}
-          {btn("</>", "Code block", editor.isActive("codeBlock"), () =>
+          {btn(<span className="tool-glyph">&lt;/&gt;</span>, "Code block", editor.isActive("codeBlock"), () =>
             chain().toggleCodeBlock().run(),
           )}
-          {btn("🔗", "Insert / edit link", editor.isActive("link"), setLink)}
-          {btn("―", "Horizontal rule", false, () =>
+          {btn(<span className="tool-glyph">🔗</span>, "Insert / edit link", editor.isActive("link"), setLink)}
+          {btn(<span className="tool-glyph">―</span>, "Horizontal rule", false, () =>
             chain().setHorizontalRule().run(),
           )}
           <span className="tool-sep" />
-          {btn("▦", "Insert table (3×3)", inTable, () =>
+          {btn(<span className="tool-glyph">▦</span>, "Insert table (3×3)", inTable, () =>
             chain()
               .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
               .run(),
@@ -443,8 +458,8 @@ export default function RichEditor(props: RichEditorProps) {
           {btn(<ImageIcon size={22} />, "Insert image", false, () =>
             fileInputRef.current?.click(),
           )}
-          {btn("↩", "Undo (Ctrl+Z)", false, () => chain().undo().run(), !editor.can().undo())}
-          {btn("↪", "Redo (Ctrl+Y)", false, () => chain().redo().run(), !editor.can().redo())}
+          {btn(<span className="tool-glyph">↩</span>, "Undo (Ctrl+Z)", false, () => chain().undo().run(), !editor.can().undo())}
+          {btn(<span className="tool-glyph">↪</span>, "Redo (Ctrl+Y)", false, () => chain().redo().run(), !editor.can().redo())}
           <input
             ref={fileInputRef}
             type="file"

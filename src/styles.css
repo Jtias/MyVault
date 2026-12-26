@@ -711,14 +711,14 @@ label input, label textarea, label select { color: var(--text); font-weight: 400
     display: flex; gap: 0; flex-wrap: nowrap; justify-content: flex-start;
   }
   .tile {
-    position: relative; width: 99.7px; height: 84.4px; border-radius: 18.93px;
+    position: relative; width: 99.7px; height: 84.4px; border-radius: 30px;
     padding: 0; display: block; flex: none;
   }
-  .tile-secret { margin-left: 24.4px; }
-  .tile-upload { margin-left: 31px; }
-  .tile-sync { margin-left: 12.2px; }
-  .tile-settings { margin-left: 21.6px; }
-  .tile-exit { margin-left: 21.6px; }
+  .tile-secret { margin-left: 25px; }
+  .tile-upload { margin-left: 24.9px; }
+  .tile-sync { margin-left: 24px; }
+  .tile-settings { margin-left: 25px; }
+  .tile-exit { margin-left: 25px; }
   .tile svg { position: absolute; }
   .tile-note svg { left: 31.7px; top: 11.2px; }
   .tile-secret svg { left: 23.4px; top: 10.2px; }
@@ -969,3 +969,423 @@ label input, label textarea, label select { color: var(--text); font-weight: 400
   }
   .save-row-spacer { display: none; }
 }
+
+/* ---- rev v01.2: editor page scroll fix ----
+   The editor page was locked to height:100dvh + overflow:hidden, so on
+   any viewport shorter than the 900px design height the attachments and
+   Save/Delete row were clipped below the fold with no way to reach them.
+   Now the page grows to its content and scrolls normally; at exactly
+   1440x900 the content is exactly 900px, so design positions are
+   unchanged. The note body keeps its own internal scroll (toolbar stays
+   put), and wheel/touch over the note chains to the page once the note
+   itself has scrolled to its end. */
+.layout.editor-open {
+  height: auto;
+  min-height: 100dvh;
+  overflow: visible;
+}
+.editor-main { flex: 1 0 auto; }
+.editor-fullscreen {
+  height: auto;
+  min-height: 100dvh;
+  overflow: visible;
+}
+.rich-editor-scroll { overscroll-behavior: auto; }
+
+/* ---- rev v01.3: exact designed elements, dynamic fit ----
+   Junan (2026-12-26): use the exact design he made, dynamically fitted
+   to the page — not rigid pixel-locking. Element appearance/sizes are
+   his design values; positions flow with the viewport. The theme
+   toggle sits naturally at the top-right of the page layout. */
+
+/* Toolbar: his exact glyphs/appearance (frames 03/04) */
+.rich-toolbar {
+  display: flex; flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden;
+  gap: 4px; align-items: center; padding: 6px 14px;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 12px; scrollbar-width: none;
+}
+.rich-toolbar::-webkit-scrollbar { display: none; }
+.rich-toolbar .tool, .tool-select, .tool-color {
+  flex: none; height: 39.2px; min-height: 39.2px; padding: 0;
+  border-radius: 19.6px; background: var(--panel-2);
+  border: 1px solid var(--border); color: var(--text);
+  display: inline-grid; place-items: center;
+}
+.rich-toolbar .tool { width: 42px; min-width: 42px; }
+.tool-bold-ctrl-b, .tool-italic-ctrl-i, .tool-underline-ctrl-u,
+.tool-strikethrough { width: 40px; min-width: 40px; }
+.tool-clear-text-colour, .tool-clear-highlight, .tool-color {
+  width: 44px; min-width: 44px;
+}
+.tool-code-block { width: 46px; min-width: 46px; }
+.tool-insert-image { width: 41px; min-width: 41px; height: 41px; }
+.tool-style-select { width: 91.9px; }
+.tool-size-select { width: 64px; }
+.tool-select { font-size: 14px; font-weight: 500; text-align: center; }
+.tool-glyph {
+  font-size: 20px; font-weight: 500; line-height: 1; color: var(--text);
+  display: inline-block;
+}
+.glyph-bold { font-weight: 700; }
+.glyph-italic { font-style: italic; }
+.glyph-underline { text-decoration: underline; text-underline-offset: 3px; }
+.glyph-strike { text-decoration: line-through; }
+.glyph-small { font-size: 14px; }
+.glyph-quote { font-size: 30px; }
+.rich-toolbar .tool.active {
+  background: var(--accent-soft); border-color: var(--accent);
+  color: var(--text); font-weight: 500;
+}
+.tool-sep {
+  width: 1px; flex: none; align-self: stretch; margin: 0 6.6px;
+  background: var(--border);
+}
+/* A / H: letter over a colour bar, exactly as designed. The native
+   colour input is an invisible overlay so clicking still picks. */
+.tool-color {
+  position: relative; cursor: pointer;
+  display: inline-flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 2px;
+}
+.tool-color-letter { font-size: 14px; font-weight: 500; line-height: 1; }
+.tool-color-bar {
+  width: 24px; height: 6.9px; border-radius: 1px; display: block;
+  border: 1px solid var(--border);
+}
+.tool-color input[type="color"] {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  opacity: 0; padding: 0; border: none; background: none; cursor: pointer;
+}
+
+/* Dynamic fit (desktop/tablet): designed sizes, flowing positions */
+@media (min-width: 761px) {
+  .layout { width: 100%; max-width: none; margin: 0; padding: 0 16px 24px; gap: 0; }
+  .layout.editor-open { padding: 0; }
+
+  /* Home */
+  .home-head {
+    position: relative; display: flex; flex-direction: column;
+    align-items: center; height: auto; padding: 16px 0 0;
+  }
+  .home-head .screen-toggle, .settings-head .screen-toggle,
+  .auth-screen .screen-toggle {
+    position: absolute; top: 21px; right: 27px; z-index: 5;
+  }
+  .home-head .brand-logo {
+    position: static; width: 179.7px; height: 145.4px; object-fit: cover;
+  }
+  .tile-row {
+    position: static; display: flex; flex-wrap: wrap; justify-content: center;
+    gap: 12px 25px; margin-top: 8px;
+  }
+  .tile {
+    position: relative; width: 99.7px; height: 84.4px; border-radius: 30px;
+    margin: 0; padding: 10px 4px 6px; display: flex; flex-direction: column;
+    align-items: center; justify-content: flex-start; gap: 5px; flex: none;
+  }
+  .tile svg { position: static; }
+  .tile > span {
+    position: static; font-size: 13px; font-weight: 500; line-height: 16px;
+    text-align: center;
+  }
+  .tile > span.tile-sync-label { line-height: 13.3px; }
+  .toolbar {
+    position: static; width: min(1100px, 100%); height: auto;
+    margin: 18px auto 0; display: flex; justify-content: space-between;
+    align-items: center; gap: 16px;
+  }
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+  .tab {
+    width: 60px; min-width: 60px; height: 30px; min-height: 30px;
+    padding: 0; border-radius: 8px; font-size: 14px; font-weight: 500;
+    margin: 0;
+  }
+  .tab.active { font-weight: 600; }
+  .toolbar .search {
+    position: static; width: min(414px, 100%); height: 30px; min-height: 30px;
+    padding: 0 12px; border-radius: 8px; font-size: 14px; flex: none;
+  }
+  .columns { display: block; width: min(1100px, 100%); margin: 0 auto; }
+  .list { width: 100%; margin: 18px 0 0; gap: 14px; }
+  .card.item {
+    position: relative; width: 100%; height: auto; min-height: 104px;
+    padding: 16px 18px 14px; border-radius: 12px; display: flex;
+    flex-direction: column;
+  }
+  .card.item .item-head { display: flex; justify-content: space-between; gap: 16px; }
+  .card.item .item-title {
+    position: static; font-size: 18px; font-weight: 700; line-height: 22px;
+    padding: 0; text-align: left;
+  }
+  .card.item .item-head .muted {
+    position: static; font-size: 12px; line-height: 15px; white-space: nowrap;
+  }
+  .card.item .tags { position: static; margin: 10px 0 0; gap: 6px; }
+  .tag {
+    height: 24px; border-radius: 12px; padding: 0 12px; font-size: 12px;
+    font-weight: 500; display: inline-flex; align-items: center;
+  }
+  .card-actions {
+    position: static; margin-top: auto; padding-top: 8px;
+    display: flex; justify-content: flex-end; gap: 8px;
+  }
+  .card-actions button {
+    width: 64px; min-width: 64px; height: 34px; min-height: 34px;
+    padding: 0; border-radius: 8px; font-size: 13px;
+  }
+
+  /* Auth */
+  .auth-screen {
+    display: block; width: 100%; max-width: none; margin: 0;
+    min-height: 100dvh; padding: 0 16px 40px; position: relative;
+  }
+  .card.auth {
+    position: static; width: min(676.5px, 100%); height: auto;
+    margin: min(104px, 8vh) auto 0; padding: 26.5px 37.7px 34px;
+    gap: 0; border-radius: 12px;
+  }
+  .auth-logo {
+    width: min(320px, 72vw); height: auto; aspect-ratio: 320 / 288;
+    object-fit: cover; margin: 0 auto; flex: none;
+  }
+  .auth-intro { width: auto; max-width: 420px; margin: 0 auto; }
+  .card.auth > label { margin-top: 15px; gap: 7px; font-size: 13px; }
+  .card.auth label input { height: 47.1px; min-height: 47.1px; padding: 0 18px; border-radius: 8px; }
+  .card.auth button.primary {
+    height: 49.4px; min-height: 49.4px; margin-top: 29px;
+    border-radius: 8px; font-size: 15px; font-weight: 600; flex: none;
+  }
+  .card.auth button.link { align-self: center; margin-top: 16px; }
+
+  /* Settings */
+  .settings-head {
+    position: relative; display: flex; flex-direction: column;
+    align-items: center; height: auto; padding: 4px 0 0;
+  }
+  .settings-logo {
+    position: static; width: 132px; height: 132.5px; object-fit: fill;
+  }
+  .settings-head-actions {
+    position: static; align-self: flex-end; margin: -34px 11px 10px 0;
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .settings-head-actions .sync-indicator,
+  .settings-head-actions > button:nth-child(2),
+  .settings-head-actions .icon-button {
+    width: auto; height: 40px; min-height: 40px; margin: 0;
+    padding: 0 16px; border-radius: 8px; font-size: 13px; position: static;
+  }
+  .settings-head-actions .icon-button { padding: 0 17px; }
+  .settings-head-actions .icon-button svg { position: static; }
+  .settings-card {
+    width: min(1029px, 100%); height: auto; margin: 0 auto;
+    padding: 14px 24.5px 26px; border-radius: 12px; overflow: visible;
+  }
+  .settings-title-row { gap: 17px; height: auto; }
+  .back-arrow { margin: 0; }
+  .settings-title-row h2 { margin: 0; font-size: 22px; font-weight: 700; }
+  .settings-backup-row { margin-top: 12px; display: flex; gap: 12px; flex-wrap: wrap; }
+  .settings-export, .settings-import {
+    width: auto; min-width: 257px; height: 41.6px; min-height: 41.6px;
+    margin: 0; padding: 0 18px; border-radius: 8px; font-size: 13px;
+  }
+  .sync-panel { margin-top: 18px; gap: 0; }
+  .sync-desc { width: auto; max-width: 687px; }
+  .sync-grid {
+    display: grid; grid-template-columns: 1fr 1fr;
+    column-gap: 15px; row-gap: 19px; margin-top: 12px;
+  }
+  .sync-grid label input, .token-row input {
+    height: 41.6px; min-height: 41.6px; padding: 0 14px; border-radius: 8px;
+  }
+  .token-row { display: flex; gap: 12px; }
+  .token-row input { width: auto; flex: 1; min-width: 0; }
+  .sync-show-token {
+    width: 98px; flex: none; height: 41.6px; min-height: 41.6px;
+    padding: 0; border-radius: 8px; font-size: 13px;
+  }
+  .sync-conflict-label select {
+    width: 100%; height: 43.8px; min-height: 43.8px;
+    padding: 0 14px; border-radius: 8px;
+  }
+  .sync-actions-row { margin-top: 20px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .sync-btn {
+    width: auto; min-width: 135px; height: 43.8px; min-height: 43.8px;
+    margin: 0; padding: 0 18px; border-radius: 8px; font-size: 13px; flex: none;
+  }
+  .sync-extras, .settings-extras { width: auto; }
+
+  /* Editors */
+  .editor-fullscreen, .editor-secret {
+    padding: 14px clamp(12px, 2.5vw, 36px) 40px; gap: 0;
+  }
+  .editor-topbar {
+    position: static; width: auto; height: auto; display: flex;
+    align-items: center; gap: 16px; flex-wrap: nowrap;
+  }
+  .back-button {
+    position: static; width: auto; height: 36px; min-height: 36px;
+    padding: 0 14px; border-radius: 8px; font-size: 13px; font-weight: 500;
+    flex: none;
+  }
+  .editor-topbar h2 {
+    position: static; flex: 1; min-width: 0; font-size: 17px; font-weight: 700;
+    line-height: 21px; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .topbar-unsaved {
+    position: static; font-size: 13px; font-weight: 700; line-height: 16px;
+    white-space: nowrap;
+  }
+  .topbar-synced {
+    position: static; font-size: 12px; font-weight: 600; line-height: 15px;
+    white-space: nowrap;
+  }
+  .editor-topbar .theme-switch { position: static; flex: none; }
+  .editor-meta-row { display: flex; gap: 27px; margin-top: 5px; }
+  .editor-title-field { flex: 1.9; width: auto; min-width: 0; }
+  .editor-tags-field { flex: 1; width: auto; min-width: 0; margin: 0; padding: 0; }
+  .editor-title-field { font-size: 20px; font-weight: 500; text-indent: 0; }
+  .editor-tags-field { font-size: 13px; }
+  .editor-meta-row input {
+    height: 38px; min-height: 38px; padding: 0 12px; border-radius: 8px;
+    margin-top: 7px;
+  }
+  .secret-fields {
+    margin-top: 10px; display: grid; grid-template-columns: repeat(3, 1fr);
+    column-gap: 8px; row-gap: 0;
+  }
+  .secret-fields input { height: 38px; min-height: 38px; padding: 0 12px; border-radius: 8px; }
+  .row.secret-actions {
+    margin-top: 9px; display: flex; gap: 8px; flex-wrap: wrap;
+    align-items: center;
+  }
+  .secret-actions button {
+    width: auto; height: 34px; min-height: 34px; margin: 0;
+    padding: 0 14px; border-radius: 8px; font-size: 13px; flex: none;
+  }
+  .secret-show { min-width: 86px; }
+  .secret-copy-user { min-width: 132px; }
+  .secret-copy-pass { min-width: 126px; }
+  .secret-generate { min-width: 96px; }
+  .secret-gen-options { margin-left: 8px; }
+  .editor-body-field { flex: none; margin-top: 13px; }
+  .editor-secret .editor-body-field { margin-top: 9px; }
+  .editor-fullscreen .rich-editor {
+    width: 100%; border-radius: 16px; display: flex; flex-direction: column;
+  }
+  .editor-note .rich-editor { height: clamp(320px, calc(100dvh - 252px), 648px); }
+  .editor-secret .rich-editor { height: clamp(300px, calc(100dvh - 370px), 539px); }
+  .editor-note .rich-toolbar, .editor-secret .rich-toolbar {
+    width: auto; height: 51px; margin: 9px 12px 0; padding: 6px 14px;
+    border-radius: 12px; flex: none;
+  }
+  .editor-secret .rich-toolbar .tool, .editor-secret .tool-select,
+  .editor-secret .tool-color { height: 39.2px; min-height: 39.2px; }
+  .rich-editor-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+  .editor-note .rich-editor-content, .editor-secret .rich-editor-content {
+    padding: 20px 18px; font-size: 16px;
+  }
+  .editor-fullscreen .attachments { margin-top: 12px; flex: none; }
+  .attachments-summary {
+    position: static; height: auto; padding: 0; font-size: 14px;
+    font-weight: 600; line-height: 17px; list-style: none;
+  }
+  .attachments-drop-text {
+    position: static; font-size: 12px; font-weight: 400; color: var(--muted);
+    margin-left: 12px;
+  }
+  .editor-save-row {
+    position: static; height: auto; margin-top: 9px; display: flex;
+    align-items: center; gap: 14px;
+  }
+  .editor-save-row .primary, .editor-save-row .danger {
+    position: static; width: 96px; min-width: 96px; height: 40px;
+    min-height: 40px; padding: 0; border-radius: 8px; font-size: 14px;
+    flex: none;
+  }
+  .editor-save-row .primary { font-weight: 600; }
+  .editor-save-row .unsaved-indicator, .editor-save-row .muted {
+    position: static; font-size: 13px; line-height: 16px;
+  }
+  .save-row-spacer { display: block; flex: 1; }
+}
+
+/* ---- rev v01.3: intact theme toggle + one-line toolbar ----
+   Bug: the dynamic-fit section set .editor-topbar .theme-switch to
+   position:static, so its absolutely-positioned knob/icons anchored
+   to the page instead of the switch (knob top-left, icons at screen
+   edges). The switch is one fixed 58x34 unit everywhere; only its
+   placement in the layout flows. */
+.theme-switch,
+.editor-topbar .theme-switch,
+.editor-note .editor-topbar .theme-switch,
+.editor-secret .editor-topbar .theme-switch {
+  position: relative;
+  left: auto; top: auto; right: auto; bottom: auto;
+  width: 58px; height: 34px; min-width: 58px; min-height: 34px;
+  flex: none; overflow: hidden;
+}
+.theme-switch-icon {
+  position: absolute; top: 50%; transform: translateY(-50%);
+}
+.theme-switch-icon.sun { left: 7px; right: auto; }
+.theme-switch-icon.moon { right: 8px; left: auto; }
+.theme-switch-knob {
+  position: absolute; top: 2px; width: 30px; height: 30px;
+}
+.theme-switch.dark .theme-switch-knob { left: 26px; }
+.theme-switch.light .theme-switch-knob { left: 2px; }
+.screen-toggle { position: absolute; top: 21px; right: 27px; z-index: 5; }
+@media (max-width: 760px) {
+  .screen-toggle { top: 12px; right: 12px; }
+}
+
+/* Toolbar: always one line, sideways scroll when width doesn't cover
+   it — desktop and mobile continuous scroll, never wraps. */
+.rich-toolbar,
+.editor-note .rich-toolbar,
+.editor-secret .rich-toolbar,
+.editor-fullscreen .rich-toolbar {
+  display: flex; flex-wrap: nowrap;
+  overflow-x: auto; overflow-y: hidden;
+  max-width: 100%; box-sizing: border-box;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+.rich-toolbar::-webkit-scrollbar { display: none; }
+.rich-toolbar > * { flex: 0 0 auto; }
+
+/* Logo: full shield/MyVault artwork visible, never cropped.
+   object-fit:cover in the designed boxes cut off top/bottom. */
+.home-head .brand-logo, .brand-logo,
+.auth-logo, .auth-logo-small,
+.settings-logo {
+  object-fit: contain;
+}
+.home-head .brand-logo { width: 179.7px; height: 145.4px; }
+.auth-logo { aspect-ratio: auto; }
+.settings-logo { width: 132px; height: 132.5px; }
+@media (max-width: 760px) {
+  .brand-logo { width: 132px; height: auto; }
+}
+
+/* ---- rev v01.4: image layout, PIN lock, storage tracker ---- */
+.rich-editor-content { position: relative; }
+.vault-image.layout-wrap { max-width: 60%; margin: 0.4em 1em 0.6em 0; }
+.vault-image.layout-wrap.align-left, .vault-image.layout-wrap.align-center { float: left; }
+.vault-image.layout-wrap.align-right { float: right; margin: 0.4em 0 0.6em 1em; }
+.vault-image.layout-float {
+  position: absolute; z-index: 4; margin: 0; text-align: left;
+}
+.vault-image.layout-float .vault-image-inner { display: block; }
+.vault-image-controls { flex-wrap: wrap; justify-content: center; }
+.pin-modal { width: min(420px, 100%); }
+.pin-modal input { letter-spacing: 0.5em; text-align: center; font-size: 20px; }
+.storage-tracker { margin-bottom: 24px; }
+.storage-bar { height: 12px; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; background: var(--panel-2); }
+.storage-fill { height: 100%; background: var(--accent); min-width: 2px; }
+.storage-fill.warn { background: var(--danger); }
+.storage-breakdown, .storage-largest { margin: 8px 0; padding-left: 18px; }

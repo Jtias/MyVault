@@ -247,6 +247,8 @@ pub enum Item {
         tags: Vec<String>,
         #[serde(default)]
         attachment_ids: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin_lock: Option<serde_json::Value>,
         created_at: i64,
         updated_at: i64,
     },
@@ -266,6 +268,8 @@ pub enum Item {
         tags: Vec<String>,
         #[serde(default)]
         attachment_ids: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin_lock: Option<serde_json::Value>,
         created_at: i64,
         updated_at: i64,
     },
@@ -280,6 +284,8 @@ pub enum Item {
         parent_id: Option<Uuid>,
         #[serde(default)]
         inline: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin_lock: Option<serde_json::Value>,
         created_at: i64,
         updated_at: i64,
     },
@@ -752,6 +758,7 @@ impl UnlockedVault {
             tags: meta.tags,
             parent_id,
             inline,
+            pin_lock: None,
             created_at: now,
             updated_at: now,
         });
@@ -911,6 +918,7 @@ mod tests {
             body_text: "dummy body".into(),
             tags: vec!["dummy".into()],
             attachment_ids: vec![],
+            pin_lock: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -927,6 +935,7 @@ mod tests {
             notes_text: "dummy".into(),
             tags: vec![],
             attachment_ids: vec![],
+            pin_lock: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -1095,6 +1104,7 @@ mod tests {
             body_text: "Rich title bold".into(),
             tags: vec!["rich".into()],
             attachment_ids: vec![Uuid::new_v4()],
+            pin_lock: None,
             created_at: 1,
             updated_at: 1,
         });
@@ -1110,6 +1120,7 @@ mod tests {
             notes_text: "Rich title bold".into(),
             tags: vec![],
             attachment_ids: vec![],
+            pin_lock: None,
             created_at: 1,
             updated_at: 1,
         });

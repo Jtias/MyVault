@@ -1,3 +1,6 @@
+import type { PinLock } from "./pin-lock";
+export type { PinLock };
+
 export interface NoteItem {
   kind: "note";
   id: string;
@@ -11,6 +14,8 @@ export interface NoteItem {
   tags: string[];
   /** Ids of File items attached to this note (inline images excluded). */
   attachment_ids?: string[];
+  /** Optional 4-digit PIN gate (salted hash only). */
+  pin_lock?: PinLock | null;
   created_at: number;
   updated_at: number;
 }
@@ -31,6 +36,8 @@ export interface SecretItem {
   tags: string[];
   /** Ids of File items attached to this secret (inline images excluded). */
   attachment_ids?: string[];
+  /** Optional 4-digit PIN gate (salted hash only). */
+  pin_lock?: PinLock | null;
   created_at: number;
   updated_at: number;
 }
@@ -46,6 +53,8 @@ export interface FileItem {
   parent_id: string | null;
   /** True for images embedded in a note/secret doc (GC'd when unreferenced). */
   inline: boolean;
+  /** Optional 4-digit PIN gate (salted hash only). */
+  pin_lock?: PinLock | null;
   created_at: number;
   updated_at: number;
 }

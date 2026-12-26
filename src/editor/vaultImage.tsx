@@ -13,6 +13,7 @@ export interface VaultImageOptions {
 }
 
 export type VaultImageAlign = "left" | "center" | "right";
+export type VaultImageLayout = "block" | "float" | "wrap";
 
 const MIN_WIDTH = 40;
 
@@ -24,6 +25,11 @@ function VaultImageView(props: ReactNodeViewProps) {
   const width = node.attrs.width as number | null;
   const align = (node.attrs.align as VaultImageAlign) || "center";
   const caption = (node.attrs.caption as string) || "";
+  const layout = (node.attrs.layout as VaultImageLayout) || "block";
+  const posX = (node.attrs.x as number | null) ?? 0;
+  const posY = (node.attrs.y as number | null) ?? 0;
+  const [dragPos, setDragPos] = useState<{x:number;y:number}|null>(null);
+  const wrapRef = useRef<HTMLElement>(null);
 
   const [url, setUrl] = useState<string | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -85,12 +91,23 @@ function VaultImageView(props: ReactNodeViewProps) {
     window.addEventListener("pointerup", onUp);
   };
 
+  const startMove = (e: React.PointerEvent) => {
+    if (layout !== "float") return;
+    e.preventDefault(); e.stopPropagation();
+    const startX=e.clientX, startY=e.clientY, baseX=posX, baseY=posY;
+    const onMove=(ev:PointerEvent)=>setDragPos({x:Math.max(0,Math.round(baseX+ev.clientX-startX)),y:Math.max(0,Math.round(baseY+ev.clientY-startY))});
+    const onUp=(ev:PointerEvent)=>{window.removeEventListener("pointermove",onMove);window.removeEventListener("pointerup",onUp);setDragPos(null);updateAttributes({x:Math.max(0,Math.round(baseX+ev.clientX-startX)),y:Math.max(0,Math.round(baseY+ev.clientY-startY))});};
+    window.addEventListener("pointermove",onMove);window.addEventListener("pointerup",onUp);
+  };
   const shownWidth = dragWidth ?? width;
+  const shownPos = dragPos ?? {x:posX,y:posY};
 
   return (
     <NodeViewWrapper
       as="figure"
-      className={`vault-image align-${align}${selected ? " selected" : ""}`}
+      ref={wrapRef as never}
+      className={`vault-image align-${align} layout-${layout}${selected ? " selected" : ""}`}
+      style={layout==="float"?{left:`${shownPos.x}px`,top:`${shownPos.y}px`}:undefined}
       data-vault-image=""
       data-file-id={fileId ?? ""}
     >
@@ -100,6 +117,8 @@ function VaultImageView(props: ReactNodeViewProps) {
       >
         {url ? (
           <img
+            onPointerDown={layout==="float"?startMove:undefined}
+            style={layout==="float"?{cursor:"move",touchAction:"none"}:undefined}
             ref={imgRef}
             src={url}
             alt={caption || "Embedded image"}
@@ -122,6 +141,12 @@ function VaultImageView(props: ReactNodeViewProps) {
               contentEditable={false}
               onMouseDown={(e) => e.stopPropagation()}
             >
+              {(["block","float","wrap"] as VaultImageLayout[]).map((l)=>(
+                <button key={l} type="button" className={layout===l?"active":""}
+                  title={l==="block"?"In line with text":l==="float"?"Floating — drag anywhere, text unmoved":"Text wraps around"}
+                  onClick={()=>updateAttributes({layout:l, ...(l==="float"&&node.attrs.x==null?{x:0,y:0}:{})})}>
+                  {l==="block"?"Block":l==="float"?"Float":"Wrap"}
+                </button>))}
               {(["left", "center", "right"] as VaultImageAlign[]).map((a) => (
                 <button
                   key={a}
@@ -215,6 +240,21 @@ export const VaultImage = Node.create<VaultImageOptions>({
         parseHTML: (el) => el.getAttribute("data-caption") || "",
         renderHTML: (attrs) =>
           attrs.caption ? { "data-caption": attrs.caption } : {},
+      },
+      layout: {
+        default: "block",
+        parseHTML: (el) => el.getAttribute("data-layout") || "block",
+        renderHTML: (attrs) => ({ "data-layout": attrs.layout || "block" }),
+      },
+      x: {
+        default: null,
+        parseHTML: (el) => { const v=el.getAttribute("data-x"); return v?Number(v):null; },
+        renderHTML: (attrs) => attrs.x!=null?{"data-x":String(attrs.x)}:{},
+      },
+      y: {
+        default: null,
+        parseHTML: (el) => { const v=el.getAttribute("data-y"); return v?Number(v):null; },
+        renderHTML: (attrs) => attrs.y!=null?{"data-y":String(attrs.y)}:{},
       },
     };
   },

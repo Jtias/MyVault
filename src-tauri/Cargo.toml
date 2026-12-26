@@ -1,6 +1,6 @@
 [package]
 name = "encrypted-vault"
-version = "0.8.1"
+version = "0.8.6"
 edition = "2021"
 description = "MyVault — encrypted desktop vault for notes and secrets"
 license = "MIT"

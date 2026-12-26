@@ -14,6 +14,7 @@ import SyncPanel from "./SyncPanel";
 import { autoSync, type AutoSyncStatus } from "./auto-sync";
 import { recordLocalVaultModified, type ConflictChoice } from "./sync";
 import { isDraftDirty, snapshotOfDraft } from "./draft-dirty";
+import { createPinLock, verifyPinLock, type PinLock } from "./pin-lock";
 import myVaultLogo from "./assets/myvault-logo.png";
 import {
   LockIcon,
@@ -288,6 +289,17 @@ export default function App() {
     autoSync.getStatus(),
   );
   const [autoConflictOpen, setAutoConflictOpen] = useState(false);
+  const [pinModal, setPinModal] = useState<{
+    type: "open" | "set" | "change" | "remove";
+    item: Item;
+    action?: () => void;
+  } | null>(null);
+  const [pinInput, setPinInput] = useState("");
+  const [pinInput2, setPinInput2] = useState("");
+  const [pinError, setPinError] = useState("");
+  const pinUnlocked = useRef<Set<string>>(new Set());
+  const pinAttempts = useRef<Map<string, { count: number; until: number }>>(new Map());
+  const [vaultBytes, setVaultBytes] = useState<number | null>(null);
   const autoConflictResolve = useRef<((c: ConflictChoice) => void) | null>(null);
   const screenRef = useRef<Screen>("loading");
   const lockTimer = useRef<number | undefined>(undefined);
@@ -337,6 +349,12 @@ export default function App() {
     savedSnapshot.current = "";
     setPendingExit(null);
     setSavedAt(null);
+    pinUnlocked.current.clear();
+    pinAttempts.current.clear();
+    setPinModal(null);
+    setPinInput("");
+    setPinInput2("");
+    setVaultBytes(null);
     setScreen("unlock");
     try {
       await backend.lock();
@@ -417,6 +435,11 @@ export default function App() {
       events.forEach((e) => window.removeEventListener(e, reset));
     };
   }, [screen, doLock]);
+
+  useEffect(() => {
+    if (screen !== "main" || !showSettings) return;
+    backend.getVaultText().then((t) => setVaultBytes(t ? new Blob([t]).size : null)).catch(() => setVaultBytes(null));
+  }, [screen, showSettings, items]);
 
   useEffect(() => {
     backend
@@ -507,6 +530,74 @@ export default function App() {
     autoSync.notifyVaultChanged();
     void autoSync.flush("change");
   }, []);
+
+  const requirePin = useCallback((item: Item, action: () => void) => {
+    if (!item.pin_lock || pinUnlocked.current.has(item.id)) { action(); return; }
+    setPinInput(""); setPinInput2(""); setPinError("");
+    setPinModal({ type: "open", item, action });
+  }, []);
+  const guardedOpen = useCallback((item: Draft) => {
+    requirePin(item, () => openDraft({ ...item }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requirePin]);
+
+  const applyPinLock = useCallback(async (item: Item, lock: PinLock | null) => {
+    if (item.kind !== "file" && (draftRef.current?.id === item.id || !itemsRef.current.some((i) => i.id === item.id))) {
+      setDraft((prev) => (prev && prev.id === item.id ? { ...prev, pin_lock: lock } : prev));
+      if (lock) pinUnlocked.current.add(item.id); else pinUnlocked.current.delete(item.id);
+      return;
+    }
+    const list = await backend.saveItem({ ...item, pin_lock: lock, updated_at: now() } as Item);
+    setItems(list); itemsRef.current = list;
+    if (lock) pinUnlocked.current.add(item.id); else pinUnlocked.current.delete(item.id);
+    vaultChangedImmediate();
+  }, [vaultChangedImmediate]);
+
+  const submitPinModal = () => run(async () => {
+    if (!pinModal) return;
+    const { type, item, action } = pinModal;
+    setPinError("");
+    if (type === "open") {
+      const rec = pinAttempts.current.get(item.id);
+      if (rec && rec.until > Date.now())
+        throw new Error(`Too many wrong PINs. Wait ${Math.ceil((rec.until - Date.now()) / 1000)}s.`);
+      if (!item.pin_lock || !(await verifyPinLock(item.pin_lock, pinInput))) {
+        const count = (rec?.count ?? 0) + 1;
+        pinAttempts.current.set(item.id, { count, until: count >= 5 ? Date.now() + 30_000 : 0 });
+        if (count >= 5) pinAttempts.current.set(item.id, { count: 0, until: Date.now() + 30_000 });
+        throw new Error(count >= 5 ? "Wrong PIN. Locked out for 30 seconds." : "Wrong PIN.");
+      }
+      pinAttempts.current.delete(item.id);
+      pinUnlocked.current.add(item.id);
+      setPinModal(null); setPinInput("");
+      action?.();
+      return;
+    }
+    if (type === "set") {
+      if (!/^\d{4}$/.test(pinInput)) throw new Error("PIN must be exactly 4 digits.");
+      if (pinInput !== pinInput2) throw new Error("PINs do not match.");
+      await applyPinLock(item, await createPinLock(pinInput));
+      flash("Locked with PIN. Opening it will ask for the PIN.");
+    } else {
+      // change / remove: current PIN first
+      if (!item.pin_lock || !(await verifyPinLock(item.pin_lock, pinInput)))
+        throw new Error("Current PIN is wrong.");
+      if (type === "remove") {
+        await applyPinLock(item, null);
+        flash("PIN lock removed.");
+      } else {
+        if (!/^\d{4}$/.test(pinInput2)) throw new Error("New PIN must be exactly 4 digits.");
+        await applyPinLock(item, await createPinLock(pinInput2));
+        flash("PIN changed.");
+      }
+    }
+    setPinModal(null); setPinInput(""); setPinInput2("");
+  });
+
+  const openPinManage = (item: Item) => {
+    setPinInput(""); setPinInput2(""); setPinError("");
+    setPinModal({ type: item.pin_lock ? "change" : "set", item });
+  };
 
   const persistDraft = useCallback(async (d: Draft): Promise<Draft> => {
     setSaveStatus("saving");
@@ -643,8 +734,12 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draft, busy]);
 
-  const remove = (item: Item) =>
-    run(async () => {
+  const remove = (item: Item) => {
+    if (item.pin_lock && !pinUnlocked.current.has(item.id)) {
+      requirePin(item, () => remove(item));
+      return;
+    }
+    return run(async () => {
       const children = itemsRef.current
         .filter(isFile)
         .filter((f) => f.parent_id === item.id);
@@ -665,6 +760,7 @@ export default function App() {
       }
       if (preview?.id === item.id) setPreview(null);
     });
+  };
 
   // ---- Files ----------------------------------------------------------------
 
@@ -783,6 +879,10 @@ export default function App() {
   const matches = useCallback(
     (i: Item, q: string) => {
       if (!q) return true;
+      if (i.pin_lock) {
+        const title = i.kind === "file" ? i.name : i.title;
+        return [title, i.tags.join(" ")].join(" ").toLowerCase().includes(q);
+      }
       const hay =
         i.kind === "note"
           ? [i.title, i.tags.join(" "), i.body_text ?? "", i.body ?? ""]
@@ -985,14 +1085,14 @@ export default function App() {
 
   const fileActions = (item: FileItem, full = true) => (
     <span className="file-actions">
-      <button onClick={() => setPreview(item)}>Preview</button>
-      <button onClick={() => run(() => backend.downloadFile(item))}>
+      <button onClick={() => requirePin(item, () => setPreview(item))}>Preview</button>
+      <button onClick={() => requirePin(item, () => run(() => backend.downloadFile(item)))}>
         Download
       </button>
       {full && (
         <>
-          <button onClick={() => renameFile(item)}>Rename</button>
-          <ReplaceButton onPick={(f) => replaceFileWith(item, f)} />
+          <button onClick={() => requirePin(item, () => renameFile(item))}>Rename</button>
+          <ReplaceButton onPick={(f) => requirePin(item, () => replaceFileWith(item, f))} />
           <button className="danger" onClick={() => remove(item)}>
             Delete
           </button>
@@ -1005,7 +1105,7 @@ export default function App() {
     <article key={item.id} className="card item item-file">
       <div className="item-head">
         <strong>
-          {mimeIcon(item.mime, item.name)} {item.name}
+          {item.pin_lock ? "🔒 " : ""}{mimeIcon(item.mime, item.name)} {item.name}
         </strong>
         <span className="muted small">
           {formatDate(item.updated_at)}
@@ -1030,7 +1130,10 @@ export default function App() {
           }}
         />
       </label>
-      <div className="row">{fileActions(item)}</div>
+      <div className="row">{fileActions(item)}
+        <button onClick={() => openPinManage(item)}>{item.pin_lock ? "Change PIN" : "Lock with PIN"}</button>
+        {item.pin_lock && <button onClick={() => { setPinInput(""); setPinModal({ type: "remove", item }); }}>Remove PIN</button>}
+      </div>
     </article>
   );
 
@@ -1045,7 +1148,7 @@ export default function App() {
             <NoteIcon size={43.78} />
             <span>New Note</span>
           </button>
-          <button className="tile tile-secret" onClick={() => openDraft(blankSecret())}>
+          <button className="tile tile-secret" onClick={() => { const d = blankSecret(); openDraft(d); setPinInput(""); setPinInput2(""); setPinModal({ type: "set", item: d }); }}>
             <SecretIcon size={52.98} />
             <span>Locked Item</span>
           </button>
@@ -1164,6 +1267,41 @@ export default function App() {
             }}
           />
           <div className="settings-extras">
+          <div className="storage-tracker">
+            <h3>Storage</h3>
+            {(() => {
+              const enc = new TextEncoder();
+              const itemBytes = (i: Item) => i.kind === "file" ? i.size : enc.encode(JSON.stringify(i)).length;
+              const notes = items.filter(i=>i.kind==="note").reduce((a,i)=>a+itemBytes(i),0);
+              const secrets = items.filter(i=>i.kind==="secret").reduce((a,i)=>a+itemBytes(i),0);
+              const files = items.filter(isFile).filter(f=>!f.inline && !f.mime.startsWith("image/")).reduce((a,f)=>a+f.size,0);
+              const images = items.filter(isFile).filter(f=>f.inline || f.mime.startsWith("image/")).reduce((a,f)=>a+f.size,0);
+              const content = notes+secrets+files+images;
+              const total = vaultBytes ?? content;
+              const limit = 100*1024*1024;
+              const pct = Math.min(100, total/limit*100);
+              const largest = items.filter(isFile).sort((a,b)=>b.size-a.size).slice(0,5);
+              return (<>
+                <p className="muted small">Vault size {formatSize(total)} of 100 MB sync limit ({pct.toFixed(1)}%){total>=50*1024*1024 ? " — over 50 MB, sync warns before pushing." : ""}</p>
+                <div className="storage-bar" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}>
+                  <div className={total>=50*1024*1024?"storage-fill warn":"storage-fill"} style={{width:`${pct}%`}} />
+                </div>
+                <ul className="storage-breakdown muted small">
+                  <li>Notes: {formatSize(notes)}</li>
+                  <li>Locked items / secrets: {formatSize(secrets)}</li>
+                  <li>Files: {formatSize(files)}</li>
+                  <li>Images: {formatSize(images)}</li>
+                </ul>
+                {largest.length>0 && (<>
+                  <p className="muted small">Largest files</p>
+                  <ul className="storage-largest muted small">
+                    {largest.map(f=><li key={f.id}>{f.pin_lock?"🔒 ":""}{f.name} — {formatSize(f.size)}</li>)}
+                  </ul>
+                </>)}
+              </>);
+            })()}
+          </div>
+
           <h3>Change master password</h3>
           <div className="row">
             <input
@@ -1262,10 +1400,10 @@ export default function App() {
                 <div className="item-head">
                   <button
                     className="item-title"
-                    onClick={() => openDraft({ ...item })}
+                    onClick={() => guardedOpen(item)}
                     title={item.kind === "note" ? "Open note full screen" : "Open secret full screen"}
                   >
-                    {item.title}
+                    {item.pin_lock ? "🔒 " : ""}{item.title}
                   </button>
                   <span className="muted small">
                     {formatDate(item.updated_at)}
@@ -1279,7 +1417,9 @@ export default function App() {
                   </div>
                 )}
                 <div className="row card-actions">
-                  <button onClick={() => openDraft({ ...item })}>Edit</button>
+                  <button onClick={() => openPinManage(item)}>{item.pin_lock ? "Change PIN" : "Lock with PIN"}</button>
+                  {item.pin_lock && <button onClick={() => { setPinInput(""); setPinModal({ type: "remove", item }); }}>Remove PIN</button>}
+                  <button onClick={() => guardedOpen(item)}>Edit</button>
                   <button className="danger" onClick={() => remove(item)}>Delete</button>
                 </div>
               </article>
@@ -1494,12 +1634,49 @@ export default function App() {
                     ? `Saved ${new Date(savedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
                     : ""}
               </span>
+              <button onClick={() => openPinManage(draft)}>{draft.pin_lock ? "🔒 Change PIN" : "Lock with PIN"}</button>
+              {draft.pin_lock && <button onClick={() => { setPinInput(""); setPinModal({ type: "remove", item: draft }); }}>Remove PIN</button>}
               <span className="save-row-spacer" />
               <button className="danger" onClick={() => remove(draft)}>Delete</button>
             </div>
           </section>
         )}
       </main>
+
+
+      {pinModal && (
+        <div className="modal-overlay">
+          <div className="modal card pin-modal" role="dialog" aria-modal="true">
+            <h2>{pinModal.type === "open" ? "🔒 Enter PIN" : pinModal.type === "set" ? "Set 4-digit PIN" : pinModal.type === "change" ? "Change PIN" : "Remove PIN lock"}</h2>
+            <p className="muted">
+              {pinModal.type === "open"
+                ? "This item is locked with a PIN."
+                : "PIN lock is casual-access protection inside your unlocked vault. Your master password remains the encryption lock."}
+            </p>
+            {(error || pinError) && <div className="error">{pinError || error}</div>}
+            <label>
+              {pinModal.type === "set" ? "New PIN" : pinModal.type === "open" ? "PIN" : "Current PIN"}
+              <input type="password" inputMode="numeric" autoComplete="off" maxLength={4} autoFocus
+                value={pinInput} onChange={(e)=>setPinInput(e.target.value.replace(/\D/g,"").slice(0,4))}
+                onKeyDown={(e)=>e.key==="Enter"&&submitPinModal()} />
+            </label>
+            {(pinModal.type === "set" || pinModal.type === "change") && (
+              <label>
+                {pinModal.type === "set" ? "Confirm PIN" : "New PIN"}
+                <input type="password" inputMode="numeric" autoComplete="off" maxLength={4}
+                  value={pinInput2} onChange={(e)=>setPinInput2(e.target.value.replace(/\D/g,"").slice(0,4))}
+                  onKeyDown={(e)=>e.key==="Enter"&&submitPinModal()} />
+              </label>
+            )}
+            <div className="conflict-actions">
+              <button className="primary" disabled={busy} onClick={submitPinModal}>
+                {pinModal.type === "open" ? "Unlock item" : pinModal.type === "set" ? "Lock with PIN" : pinModal.type === "change" ? "Change PIN" : "Remove PIN"}
+              </button>
+              <button disabled={busy} onClick={()=>{setPinModal(null);setPinInput("");setPinInput2("");}}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {pendingExit && (
         <div className="modal-overlay">
