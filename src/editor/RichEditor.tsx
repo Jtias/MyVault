@@ -12,6 +12,7 @@ import TableHeader from "@tiptap/extension-table-header";
 import TableCell from "@tiptap/extension-table-cell";
 import { VaultImage } from "./vaultImage";
 import { ImageIcon } from "../icons";
+import { promptAction } from "../confirm";
 
 export interface RichEditorProps {
   /** TipTap/ProseMirror JSON doc, or null for legacy plain-text items. */
@@ -276,9 +277,9 @@ export default function RichEditor(props: RichEditorProps) {
     </button>
   );
 
-  const setLink = () => {
+  const setLink = async () => {
     const prev = editor.getAttributes("link").href as string | undefined;
-    const url = window.prompt(
+    const url = await promptAction(
       "Link URL (http://, https:// or mailto:). Leave empty to remove the link.",
       prev ?? "https://",
     );

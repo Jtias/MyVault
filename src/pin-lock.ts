@@ -43,3 +43,21 @@ export async function verifyPinLock(lock: PinLock, pin: string): Promise<boolean
     diff |= candidate.charCodeAt(i) ^ lock.hash.charCodeAt(i);
   return diff === 0;
 }
+
+/** A brand-new secret ("Locked Item") must have a PIN before it can be
+ *  saved — cancelling the PIN prompt must not silently create an
+ *  unlocked item presented as locked. Existing items (including legacy
+ *  secrets created before PINs) may still be saved without one. */
+export function requiresPinForSave(
+  item: { kind: string; pin_lock?: PinLock | null },
+  existsInVault: boolean,
+): boolean {
+  return item.kind === "secret" && !existsInVault && !item.pin_lock;
+}
+
+/** Honest label: a secret is only a "locked item" when it has a PIN. */
+export function secretDisplayLabel(item: {
+  pin_lock?: PinLock | null;
+}): "locked item" | "secret" {
+  return item.pin_lock ? "locked item" : "secret";
+}

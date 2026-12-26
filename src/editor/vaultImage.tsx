@@ -91,8 +91,17 @@ function VaultImageView(props: ReactNodeViewProps) {
     window.addEventListener("pointerup", onUp);
   };
 
+  const selectSelf = () => {
+    const pos = props.getPos?.();
+    if (typeof pos === "number")
+      props.editor.commands.setNodeSelection(pos);
+  };
   const startMove = (e: React.PointerEvent) => {
     if (layout !== "float") return;
+    // Select first so the layout controls appear; preventDefault below
+    // would otherwise stop the click from ever selecting the node,
+    // locking the image in float layout with no way back.
+    selectSelf();
     e.preventDefault(); e.stopPropagation();
     const startX=e.clientX, startY=e.clientY, baseX=posX, baseY=posY;
     const onMove=(ev:PointerEvent)=>setDragPos({x:Math.max(0,Math.round(baseX+ev.clientX-startX)),y:Math.max(0,Math.round(baseY+ev.clientY-startY))});
@@ -118,6 +127,7 @@ function VaultImageView(props: ReactNodeViewProps) {
         {url ? (
           <img
             onPointerDown={layout==="float"?startMove:undefined}
+            onClick={selectSelf}
             style={layout==="float"?{cursor:"move",touchAction:"none"}:undefined}
             ref={imgRef}
             src={url}
@@ -160,7 +170,6 @@ function VaultImageView(props: ReactNodeViewProps) {
               ))}
               <input
                 className="vault-image-caption-input"
-                placeholder="Caption…"
                 value={captionDraft}
                 onChange={(e) => setCaptionDraft(e.target.value)}
                 onBlur={() => {

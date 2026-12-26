@@ -11,6 +11,7 @@ import {
 } from "../src/auto-sync";
 import {
   GitHubSyncClient,
+  clearSyncState,
   GitHubSyncError,
   classifySyncError,
   base64ToText,
@@ -63,7 +64,7 @@ const store = new Map<string, string>();
 // ---- valid vault text fixture ------------------------------------------------
 const b64 = (n: number, fill: number) =>
   Buffer.from(new Uint8Array(n).fill(fill)).toString("base64");
-function makeVault(tag: number): string {
+function makeVault(tag: number, wrapTag = 3): string {
   return JSON.stringify({
     magic: "EVAULT",
     version: 2,
@@ -75,7 +76,7 @@ function makeVault(tag: number): string {
       salt_b64: b64(16, tag),
     },
     wrapped_key_password: { nonce_b64: b64(24, 1), ciphertext_b64: b64(48, 2) },
-    wrapped_key_recovery: { nonce_b64: b64(24, 3), ciphertext_b64: b64(48, 4) },
+    wrapped_key_recovery: { nonce_b64: b64(24, wrapTag), ciphertext_b64: b64(48, wrapTag + 1) },
     records: [],
     blobs: [],
   });
@@ -105,10 +106,10 @@ function mockFetch(repo: MockRepo): typeof fetch {
       });
     if (repo.failStatus) return json(repo.failStatus, { message: "mock failure" });
     const u = new URL(url);
-    if (u.pathname === "/repos/Jtias/MyVaultSync" && init.method === "GET") {
+    if (u.pathname === "/repos/vaultuser/VaultSyncRepo" && init.method === "GET") {
       return json(200, { private: repo.isPrivate, default_branch: "main" });
     }
-    if (u.pathname === "/repos/Jtias/MyVaultSync/commits" && init.method === "GET") {
+    if (u.pathname === "/repos/vaultuser/VaultSyncRepo/commits" && init.method === "GET") {
       if (!repo.file || repo.commitDate === null) return json(200, []);
       return json(200, [
         {
@@ -120,7 +121,7 @@ function mockFetch(repo: MockRepo): typeof fetch {
         },
       ]);
     }
-    if (u.pathname.startsWith("/repos/Jtias/MyVaultSync/git/blobs/")) {
+    if (u.pathname.startsWith("/repos/vaultuser/VaultSyncRepo/git/blobs/")) {
       if (!repo.file) return json(404, { message: "Not Found" });
       return json(200, {
         sha: repo.file.sha,
@@ -129,7 +130,7 @@ function mockFetch(repo: MockRepo): typeof fetch {
         content: textToBase64(repo.file.text),
       });
     }
-    if (u.pathname === "/repos/Jtias/MyVaultSync/contents/vault.evault.json") {
+    if (u.pathname === "/repos/vaultuser/VaultSyncRepo/contents/vault.evault.json") {
       if (init.method === "GET") {
         if (!repo.file) return json(404, { message: "Not Found" });
         if (repo.omitInlineContent)
@@ -175,8 +176,8 @@ function mockFetch(repo: MockRepo): typeof fetch {
 }
 
 const settings: SyncSettings = {
-  owner: "Jtias",
-  repo: "MyVaultSync",
+  owner: "vaultuser",
+  repo: "VaultSyncRepo",
   branch: "main",
   path: "vault.evault.json",
   rememberToken: false,
@@ -192,8 +193,10 @@ function makeDeps(
     conflict?: ConflictChoice;
     confirm?: boolean;
     conflictMode?: "recent" | "ask";
-    onConflictCalled?: () => void;
+    onConflictCalled?: (reason?: { noBaseline: boolean; recoveryWrapDiffers: boolean; message: string }) => void;
     confirmCalled?: () => void;
+    beforeReplaceLocal?: () => Promise<boolean>;
+    confirmForce?: boolean;
   } = {},
 ): SyncDeps & { downloaded: string[] } {
   const downloaded: string[] = [];
@@ -219,13 +222,14 @@ function makeDeps(
     },
     confirmForcePush: async () => {
       choices.confirmCalled?.();
-      return choices.confirm ?? true;
+      return choices.confirmForce ?? choices.confirm ?? true;
     },
     confirmLargePush: async () => true,
-    onConflict: async () => {
-      choices.onConflictCalled?.();
+    onConflict: async (reason) => {
+      choices.onConflictCalled?.(reason);
       return choices.conflict ?? "cancel";
     },
+    beforeReplaceLocal: choices.beforeReplaceLocal,
     downloaded,
   };
 }
@@ -259,7 +263,7 @@ async function main() {
 
   // decideSync matrix
   const state: SyncState = {
-    target: "Jtias/MyVaultSync@main:vault.evault.json",
+    target: "vaultuser/VaultSyncRepo@main:vault.evault.json",
     remoteSha: "sha-1",
     localHash: "h1",
     lastSyncAt: 0,
@@ -292,6 +296,19 @@ async function main() {
   outcome = await syncNow(makeDeps(repo, local));
   check("remote change pulls", outcome.action === "pulled" && local.text === makeVault(3) && outcome.replacedLocal);
 
+  // Item 6: editing starts / local changes while pull is in flight ->
+  // recheck immediately before replacing; nothing is overwritten.
+  repo.file = { text: makeVault(6), sha: "sha-remote-6" };
+  outcome = await syncNow(makeDeps(repo, local, {
+    beforeReplaceLocal: async () => false,
+  }));
+  check("pull deferred when editing began", outcome.action === "deferred" && local.text === makeVault(3));
+  outcome = await syncNow(makeDeps(repo, local, {
+    confirmCalled: () => { local.text = makeVault(7); },
+  }));
+  check("pull aborted when local changed mid-sync", outcome.action === "deferred" && local.text === makeVault(7));
+  local.text = makeVault(3);
+
   // both changed -> conflict cancel overwrites nothing
   local.text = makeVault(4);
   repo.file = { text: makeVault(5), sha: "sha-remote-2" };
@@ -306,6 +323,27 @@ async function main() {
   // conflict keep-mine (confirmed)
   outcome = await syncNow(makeDeps(repo, local, { conflict: "keep-mine", confirm: true }));
   check("conflict keep mine pushes", outcome.action === "pushed" && repo.file.text === makeVault(4));
+
+  // Item 10: explicit keep-mine is the confirmation (auto-sync's
+  // confirmForcePush returns false and must not cancel it).
+  local.text = makeVault(41);
+  repo.file = { text: makeVault(42), sha: "sha-remote-42" };
+  outcome = await syncNow(makeDeps(repo, local, { conflict: "keep-mine", confirmForce: false }));
+  check("keep-mine pushes despite confirmForcePush false", outcome.action === "pushed" && repo.file.text === makeVault(41));
+
+  // Item 10: remote changes again during the dialog -> ask again.
+  local.text = makeVault(43);
+  repo.file = { text: makeVault(44), sha: "sha-remote-44" };
+  let conflictAsks = 0;
+  outcome = await syncNow(makeDeps(repo, local, {
+    conflict: "keep-mine",
+    confirmForce: false,
+    onConflictCalled: () => {
+      conflictAsks++;
+      if (conflictAsks === 1) repo.file = { text: makeVault(45), sha: "sha-remote-45" };
+    },
+  }));
+  check("remote changed during dialog asks again", conflictAsks === 2 && outcome.action === "pushed" && repo.file.text === makeVault(43));
 
   // conflict use-remote
   local.text = makeVault(6);
@@ -643,6 +681,80 @@ async function main() {
       outcome.action === "deferred" && sc2.repoR.file?.text === makeVault(92));
   }
 
+  // ---- item 3: no baseline / recovery-wrap change always asks ----------
+  {
+    // New device, brand-new empty vault, real vault already on GitHub.
+    // Local timestamp is newest, but recency must NOT resolve this.
+    store.clear();
+    const repoN: MockRepo = {
+      isPrivate: true,
+      file: { text: makeVault(101), sha: "sha-real" },
+      counter: 0, failStatus: null, history: [],
+      commitDate: new Date(Date.now() - 60 * 60_000).toISOString(),
+      commitMessage: "MyVault sync",
+    };
+    const localN = { text: makeVault(102) as string | null };
+    recordLocalVaultModified(Date.now());
+    let reason: { noBaseline: boolean; recoveryWrapDiffers: boolean; message: string } | undefined;
+    let conflictCalls = 0;
+    outcome = await syncNow(makeDeps(repoN, localN, {
+      conflict: "cancel", conflictMode: "recent",
+      onConflictCalled: (r) => { conflictCalls++; reason = r; },
+    }));
+    check("no-baseline: asks instead of recency push",
+      outcome.action === "cancelled" && conflictCalls === 1);
+    check("no-baseline: remote unchanged until user chooses",
+      repoN.file?.text === makeVault(101) && localN.text === makeVault(102));
+    check("no-baseline: dialog reason says no sync history",
+      reason?.noBaseline === true && /no sync history/i.test(reason.message));
+
+    // Same via auto-sync deps (save-settings path triggers auto check).
+    const autoDeps = makeDeps(repoN, localN, {
+      conflict: "cancel", conflictMode: "recent",
+      onConflictCalled: () => conflictCalls++,
+    });
+    autoDeps.auto = { allowPush: true, allowPull: true };
+    outcome = await syncNow(autoDeps);
+    check("no-baseline auto-sync: asks, remote unchanged",
+      outcome.action === "cancelled" && conflictCalls === 2 &&
+      repoN.file?.text === makeVault(101));
+  }
+  {
+    // Baseline exists, both changed, local newer — but recovery wrap
+    // differs (e.g. regenerated on the other device): must ask.
+    const sc = await conflictScenario({ localAt: 5 * 60_000, remoteAt: 2 * 60_000, tag: 110 });
+    sc.localR.text = makeVault(111, 40);
+    sc.repoR.file = { text: makeVault(112, 50), sha: "sha-wrap-diff" };
+    let reason: { recoveryWrapDiffers: boolean; message: string } | undefined;
+    const deps = makeDeps(sc.repoR, sc.localR, {
+      conflict: "cancel", conflictMode: "recent",
+      onConflictCalled: (r) => { reason = r; },
+    });
+    outcome = await syncNow(deps);
+    check("recovery-wrap differs: asks instead of recency",
+      outcome.action === "cancelled" && sc.repoR.file?.text === makeVault(112, 50));
+    check("recovery-wrap differs: dialog says recovery key changed",
+      reason?.recoveryWrapDiffers === true && /recovery key/i.test(reason.message));
+  }
+  {
+    // Baseline exists, only local changed (regenerated recovery key on
+    // this device): pushing would kill the old key on GitHub — ask first.
+    store.clear();
+    const repoW: MockRepo = { isPrivate: true, file: null, counter: 0, failStatus: null, history: [] };
+    const localW = { text: makeVault(120) as string | null };
+    await syncNow(makeDeps(repoW, localW));
+    localW.text = makeVault(121, 60);
+    recordLocalVaultModified(Date.now());
+    let conflictCalls = 0;
+    outcome = await syncNow(makeDeps(repoW, localW, {
+      conflict: "cancel", conflictMode: "recent",
+      onConflictCalled: () => conflictCalls++,
+    }));
+    check("local-only recovery-wrap change: asks before push",
+      outcome.action === "cancelled" && conflictCalls === 1 &&
+      repoW.file?.text === makeVault(120));
+  }
+
   // ---- save-only editing: dirty logic ----------------------------------
   {
     const saved = { kind: "note", id: "1", title: "T", body_text: "a", tags: [], updated_at: 100, attachment_ids: ["x"] };
@@ -669,7 +781,11 @@ async function main() {
   // hash sanity
   check("sha256 hex length", (await sha256Hex("x")).length === 64);
 
-  console.log(`\n${passed} passed, ${failed} failed`);
+    // Item 11: clearing baseline (after import) forces ask next sync.
+  clearSyncState();
+  check("clearSyncState drops baseline", loadSyncState(settings) === null);
+
+console.log(`\n${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }
 

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { backend } from "./backend";
+import type { VaultBackupInfo } from "./types";
+import { confirmAction } from "./confirm";
 import { autoSync, type AutoSyncStatus } from "./auto-sync";
 import {
   GitHubSyncClient,
@@ -46,11 +48,17 @@ export default function SyncPanel({
   const [status, setStatus] = useState("");
   const [lastSync, setLastSync] = useState(() => loadSyncState(loadSettings()));
   const [conflictOpen, setConflictOpen] = useState(false);
+  const [conflictMessage, setConflictMessage] = useState("");
   const [autoStatus, setAutoStatus] = useState<AutoSyncStatus>(() =>
     autoSync.getStatus(),
   );
   useEffect(() => autoSync.subscribe(setAutoStatus), []);
   const conflictResolve = useRef<((choice: ConflictChoice) => void) | null>(null);
+  const [backups, setBackups] = useState<VaultBackupInfo[]>([]);
+  useEffect(() => {
+    if (!compact)
+      backend.listVaultBackups().then(setBackups).catch(() => setBackups([]));
+  }, [compact]);
 
   // If this panel unmounts mid-conflict (e.g. auto-lock), resolve as
   // cancel so no overwrite can proceed unattended.
@@ -75,30 +83,31 @@ export default function SyncPanel({
       client,
       settings,
       getLocalVaultText: () => backend.getVaultText(),
-      replaceLocalVaultText: (text) => backend.replaceVaultText(text),
+      replaceLocalVaultText: (text, opts) => backend.replaceVaultText(text, opts),
       downloadRemoteBackup: (text) =>
         backend.saveVaultBackupText(text, "vault-remote-backup.evault.json"),
       confirmPullOverwrite: async () =>
-        window.confirm(
+        confirmAction(
           "Replace the vault on this device with the one from GitHub?\n\n" +
             "Your current local vault is kept as a local backup copy, and " +
             "you will unlock the downloaded vault with its master password.",
         ),
       confirmForcePush: async () =>
-        window.confirm(
+        confirmAction(
           "The vault on GitHub changed since your last sync. Push anyway " +
             "and overwrite the GitHub version with this device's vault?\n\n" +
             "The overwritten version stays in the repo's commit history.",
         ),
       confirmLargePush: async (bytes) =>
-        window.confirm(
+        confirmAction(
           `Your encrypted vault is ${(bytes / (1024 * 1024)).toFixed(1)} MB. ` +
             "GitHub sync will upload it as one file and keep a copy in " +
             "commit history on every sync. Continue?",
         ),
-      onConflict: () =>
+      onConflict: (reason) =>
         new Promise<ConflictChoice>((resolve) => {
           conflictResolve.current = resolve;
+          setConflictMessage(reason.message);
           setConflictOpen(true);
         }),
     };
@@ -171,13 +180,13 @@ export default function SyncPanel({
   const doRestorePrevious = () =>
     run(async () => {
       if (
-        !window.confirm(
+        !(await confirmAction(
           "Restore the previous local vault backup kept before the last " +
             "pull/import on this device?\n\nThe current vault becomes " +
             "the new previous backup, so this is reversible. You will " +
             "unlock the restored vault with its master password, and it " +
             "will sync as the most recent version.",
-        )
+        ))
       )
         return "Restore cancelled.";
       await backend.restorePreviousVault();
@@ -231,10 +240,10 @@ export default function SyncPanel({
       {error && <div className="error">{error}</div>}
       {status && <div className="notice">{status}</div>}
       <div className="sync-grid">
-        {field("GitHub owner", "owner", "e.g. Jtias")}
-        {field("Repository (private)", "repo", "MyVaultSync")}
-        {!compact && field("Branch", "branch", "main")}
-        {!compact && field("File path", "path", "vault.evault.json")}
+        {field("GitHub owner", "owner", "your-username")}
+        {field("Repository (private)", "repo", "private-repo")}
+        {!compact && field("Branch", "branch", "")}
+        {!compact && field("File path", "path", "")}
       </div>
       <label className="sync-token-label">
         Personal access token
@@ -372,19 +381,61 @@ export default function SyncPanel({
           </button>
         )}
         </div>
+        {!compact && backups.length > 0 && (
+          <div className="vault-backups">
+            <p className="muted small">
+              Local vault backups on this device (newest first). Conflict
+              losers are protected and never auto-deleted.
+            </p>
+            {backups.map((b) => (
+              <div className="row" key={b.id}>
+                <span className="muted small">
+                  {b.at ? new Date(b.at).toLocaleString() : "Older backup"} — {b.label}
+                  {b.protected ? " (protected)" : ""}
+                </span>
+                <button
+                  disabled={busy}
+                  onClick={() =>
+                    run(async () => {
+                      if (
+                        !(await confirmAction(
+                          "Restore this local vault backup? The current vault is backed up first, and you will unlock with the restored vault's password.",
+                        ))
+                      )
+                        return "Restore cancelled.";
+                      await backend.restoreVaultBackup(b.id);
+                      recordLocalVaultModified();
+                      onVaultReplaced();
+                      return "Local vault backup restored. Unlock with its master password.";
+                    })
+                  }
+                >
+                  Restore
+                </button>
+                <button
+                  disabled={busy}
+                  onClick={() =>
+                    run(async () => {
+                      if (!(await confirmAction("Delete this local vault backup permanently?")))
+                        return "Delete cancelled.";
+                      await backend.deleteVaultBackup(b.id);
+                      setBackups(await backend.listVaultBackups());
+                      return "Local vault backup deleted.";
+                    })
+                  }
+                >
+                  Delete
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
       {conflictOpen && (
         <div className="modal-overlay">
           <div className="modal card" role="dialog" aria-modal="true">
             <h2>Sync conflict</h2>
-            <p className="muted">
-              Both this device and GitHub changed since the last sync (or
-              this device has no sync history for that repo), and the
-              most recent version could not be determined safely — the
-              change times are too close together or unknown, or conflict
-              mode is set to “Ask me”. Nothing has been overwritten.
-              Choose what to do:
-            </p>
+            <p className="muted">{conflictMessage}</p>
             <div className="conflict-actions">
               <button onClick={() => chooseConflict("keep-mine")}>
                 Keep mine — push this device's vault over GitHub's
@@ -395,7 +446,7 @@ export default function SyncPanel({
               <button onClick={() => chooseConflict("download-remote")}>
                 Download GitHub's vault as a backup file, change nothing
               </button>
-              <button onClick={() => chooseConflict("cancel")}>Cancel sync</button>
+              <button autoFocus onClick={() => chooseConflict("cancel")}>Cancel sync</button>
             </div>
           </div>
         </div>

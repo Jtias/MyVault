@@ -72,6 +72,18 @@ export interface FileUploadMeta {
   inline: boolean;
 }
 
+export interface VaultBackupInfo {
+  id: string;
+  at: number;
+  label: string;
+  protected: boolean;
+}
+export interface ReplaceVaultOptions {
+  /** Conflict loser: keep its backup protected from auto-rotation. */
+  protectedBackup?: boolean;
+  backupLabel?: string;
+}
+
 export interface VaultBackend {
   readonly isDesktop: boolean;
   vaultExists(): Promise<boolean>;
@@ -84,9 +96,14 @@ export interface VaultBackend {
   saveItem(item: Item): Promise<Item[]>;
   deleteItem(id: string): Promise<Item[]>;
   changePassword(current: string, next: string): Promise<void>;
+  /** Re-wrap the vault key under a fresh recovery key. Requires the
+   *  master password; returns the new key to show once. The old key
+   *  stops working on the saved file; older copies are unaffected. */
+  regenerateRecoveryKey(password: string): Promise<string>;
   generatePassword(length: number, symbols: boolean): Promise<string>;
   exportBackup(): Promise<void>;
-  importBackup(): Promise<void>;
+  /** True if a backup was actually imported (false = picker cancelled). */
+  importBackup(): Promise<boolean>;
   copyText(text: string): Promise<void>;
   clearClipboardIfMatches(text: string): Promise<void>;
   /** Encrypt and store a new file; returns the updated item list. */
@@ -107,7 +124,7 @@ export interface VaultBackend {
   getVaultText(): Promise<string | null>;
   /** Validate, back up the current local vault, replace it with the
    *  given encrypted vault text, and lock. Used by sync pull/import. */
-  replaceVaultText(text: string): Promise<void>;
+  replaceVaultText(text: string, opts?: ReplaceVaultOptions): Promise<void>;
   /** Save encrypted vault text as a backup file (user-chosen path on
    *  desktop, browser download on web) without replacing the local vault. */
   saveVaultBackupText(text: string, suggestedName: string): Promise<void>;
@@ -116,4 +133,13 @@ export interface VaultBackend {
    *  vault being replaced becomes the new previous backup. Throws when
    *  no previous backup exists. */
   restorePreviousVault(): Promise<void>;
+  listVaultBackups(): Promise<VaultBackupInfo[]>;
+  restoreVaultBackup(id: string): Promise<void>;
+  deleteVaultBackup(id: string): Promise<void>;
+  /** Store an unsaved draft encrypted under the vault key (auto-lock
+   *  recovery). Plaintext drafts are never stored. */
+  saveEncryptedDraft(draftJson: string): Promise<void>;
+  /** Decrypt a stored unsaved draft, or null if none. Requires unlock. */
+  loadEncryptedDraft(): Promise<string | null>;
+  clearEncryptedDraft(): Promise<void>;
 }

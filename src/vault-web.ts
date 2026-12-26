@@ -4,6 +4,7 @@
 // password, XChaCha20-Poly1305 (@noble/ciphers) per record. Nothing is
 // sent to any server; the encrypted vault lives in IndexedDB.
 
+import { validateNewPassword } from "./password-policy";
 import { argon2id } from "hash-wasm";
 import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { MAX_FILE_BYTES, type FileItem, type FileUploadMeta, type Item } from "./types";
@@ -21,6 +22,7 @@ const recordAad = (id: string) =>
   new TextEncoder().encode(`evault-v1 record ${id}`);
 const blobAad = (id: string) =>
   new TextEncoder().encode(`evault-v2 blob ${id}`);
+const AAD_DRAFT = new TextEncoder().encode("evault-v1 unsaved-draft");
 
 interface KdfParams {
   algorithm: string;
@@ -301,8 +303,8 @@ export class WebVault {
   }
 
   static async create(password: string): Promise<{ vault: WebVault; recovery: string }> {
-    if ([...password].length < 10)
-      throw new Error("password must be at least 10 characters");
+    const weak = validateNewPassword(password);
+    if (weak) throw new Error(weak);
     const vaultKey = randomBytes(32);
     const recoveryBytes = randomBytes(32);
     const kdf = productionKdf();
@@ -312,10 +314,13 @@ export class WebVault {
     const recKey = await deriveRecoveryKey(recoveryBytes);
     const wrappedRecovery = encrypt(recKey, AAD_RECOVERY, vaultKey);
     recKey.fill(0);
+    // Encode BEFORE wiping: encoding after fill(0) handed every web user
+    // an all-zeros recovery key that could never unlock anything.
+    const recovery = encodeRecoveryKey(recoveryBytes);
     recoveryBytes.fill(0);
     return {
       vault: new WebVault(vaultKey, kdf, wrappedPassword, wrappedRecovery, []),
-      recovery: encodeRecoveryKey(recoveryBytes),
+      recovery,
     };
   }
 
@@ -419,12 +424,16 @@ export class WebVault {
     const i = this.items.findIndex((x) => x.id === item.id);
     if (i >= 0) this.items[i] = item;
     else this.items.push(item);
-    // GC: inline file items of a note/secret that its doc no longer
-    // references are deleted (item and blob). Mirrors the Rust core.
+    // GC: inline file items of a note/secret that NO item references
+    // anymore are deleted (item and blob). An image shared with
+    // another note/locked item must survive removal from this one.
     if (item.kind === "note" || item.kind === "secret") {
       const referenced = new Set<string>();
-      const doc = item.kind === "note" ? item.doc : item.notes_doc;
-      if (doc) collectReferencedFileIds(doc, referenced);
+      for (const x of this.items) {
+        const doc =
+          x.kind === "note" ? x.doc : x.kind === "secret" ? x.notes_doc : null;
+        if (doc) collectReferencedFileIds(doc, referenced);
+      }
       const doomed = this.items
         .filter(
           (x): x is FileItem =>
@@ -446,12 +455,38 @@ export class WebVault {
   delete(id: string): Item[] {
     const target = this.items.find((x) => x.id === id);
     if (!target) throw new Error("item not found");
-    // Deleting a note/secret cascades to its file items; deleting a file
-    // deletes its blob. Either way blobs and attachment links are cleaned.
+    // Which items reference which inline files (shared images)?
+    const referencedBy = new Map<string, string[]>();
+    for (const x of this.items) {
+      const doc =
+        x.kind === "note" ? x.doc : x.kind === "secret" ? x.notes_doc : null;
+      if (!doc) continue;
+      const refs = new Set<string>();
+      collectReferencedFileIds(doc, refs);
+      for (const ref of refs) {
+        referencedBy.set(ref, [...(referencedBy.get(ref) ?? []), x.id]);
+      }
+    }
+    if (target.kind === "file" && target.inline) {
+      const users = (referencedBy.get(id) ?? []).filter((u) => u !== id);
+      if (users.length > 0)
+        throw new Error("This image is still used in another note or locked item.");
+    }
+    // Deleting a note/secret cascades to its file items, except inline
+    // images still referenced by a surviving item (reparented to it).
     const doomed = new Set<string>([id]);
     if (target.kind !== "file") {
       for (const x of this.items) {
-        if (x.kind === "file" && x.parent_id === id) doomed.add(x.id);
+        if (x.kind === "file" && x.parent_id === id) {
+          const survivors = (referencedBy.get(x.id) ?? []).filter(
+            (u) => u !== id,
+          );
+          if (x.inline && survivors.length > 0) {
+            x.parent_id = survivors[0];
+          } else {
+            doomed.add(x.id);
+          }
+        }
       }
     }
     this.items = this.items.filter((x) => !doomed.has(x.id));
@@ -536,8 +571,8 @@ export class WebVault {
   }
 
   async changePassword(current: string, next: string): Promise<void> {
-    if ([...next].length < 10)
-      throw new Error("password must be at least 10 characters");
+    const weak = validateNewPassword(next);
+    if (weak) throw new Error(weak);
     const curKey = await derivePasswordKey(current, this.kdf);
     let unwrapped: Uint8Array;
     try {
@@ -555,14 +590,73 @@ export class WebVault {
       throw new Error("wrong password or recovery key");
     }
     // Upgrade weak imported parameters to production; never downgrade.
+    // Build in locals and assign together: assigning kdf before the
+    // await let a concurrent serialize() write new salt + old wrap,
+    // which neither password could open.
     const meetsProduction =
       this.kdf.m_cost_kib >= 65536 && this.kdf.t_cost >= 3;
-    this.kdf = meetsProduction
+    const newKdf = meetsProduction
       ? { ...this.kdf, salt_b64: b64encode(randomBytes(16)) }
       : productionKdf();
-    const newKey = await derivePasswordKey(next, this.kdf);
-    this.wrappedPassword = encrypt(newKey, AAD_PASSWORD, this.vaultKey);
+    const newKey = await derivePasswordKey(next, newKdf);
+    const newWrapped = encrypt(newKey, AAD_PASSWORD, this.vaultKey);
     newKey.fill(0);
+    this.kdf = newKdf;
+    this.wrappedPassword = newWrapped;
+  }
+
+  /** Re-wrap the existing vault key under a fresh recovery key.
+   *  Requires the master password (verified against the password wrap).
+   *  Nothing is mutated until the new wrap is fully computed; the
+   *  returned undo() restores the previous wrap if persisting fails, so
+   *  a half-saved regeneration can never strand the vault. The old
+   *  recovery key stops working on files saved after this; older copies
+   *  of the vault file are unaffected. */
+  async regenerateRecoveryKey(
+    password: string,
+  ): Promise<{ recovery: string; undo: () => void }> {
+    const pwKey = await derivePasswordKey(password, this.kdf);
+    let unwrapped: Uint8Array;
+    try {
+      unwrapped = decrypt(pwKey, AAD_PASSWORD, this.wrappedPassword);
+    } catch {
+      throw new Error("wrong password or recovery key");
+    } finally {
+      pwKey.fill(0);
+    }
+    const matches =
+      unwrapped.length === this.vaultKey.length &&
+      unwrapped.every((b, i) => b === this.vaultKey[i]);
+    unwrapped.fill(0);
+    if (!matches) throw new Error("wrong password or recovery key");
+
+    const recoveryBytes = randomBytes(32);
+    const recKey = await deriveRecoveryKey(recoveryBytes);
+    const wrappedRecovery = encrypt(recKey, AAD_RECOVERY, this.vaultKey);
+    recKey.fill(0);
+    const recovery = encodeRecoveryKey(recoveryBytes);
+    recoveryBytes.fill(0);
+
+    const previous = this.wrappedRecovery;
+    this.wrappedRecovery = wrappedRecovery;
+    return {
+      recovery,
+      undo: () => {
+        this.wrappedRecovery = previous;
+      },
+    };
+  }
+
+  /** Encrypt an unsaved draft under the vault key for auto-lock
+   *  recovery. Stored ciphertext only; never plaintext. */
+  encryptDraft(text: string): string {
+    return JSON.stringify(
+      encrypt(this.vaultKey, AAD_DRAFT, new TextEncoder().encode(text)),
+    );
+  }
+  decryptDraft(ciphertext: string): string {
+    const wrapped = JSON.parse(ciphertext) as WrappedKey;
+    return new TextDecoder().decode(decrypt(this.vaultKey, AAD_DRAFT, wrapped));
   }
 
   wipe() {
@@ -612,6 +706,32 @@ export async function idbGetVault(): Promise<string | null> {
   });
 }
 
+/** Compare-and-set in a single transaction: write `text` only if the
+ *  stored vault is still exactly `expected` (null = no vault). Returns
+ *  false on mismatch, leaving the stored vault untouched. This stops a
+ *  stale tab/session from overwriting a newer vault pulled meanwhile. */
+export async function idbSetVaultIfMatches(
+  expected: string | null,
+  text: string,
+): Promise<boolean> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    const store = tx.objectStore(STORE);
+    const req = store.get(KEY);
+    let matched = false;
+    req.onsuccess = () => {
+      const current = (req.result as string) ?? null;
+      matched = current === expected;
+      if (matched) store.put(text, KEY);
+    };
+    req.onerror = () => reject(req.error);
+    tx.oncomplete = () => resolve(matched);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error("storage aborted"));
+  });
+}
+
 export async function idbSetVault(text: string): Promise<void> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
@@ -624,44 +744,126 @@ export async function idbSetVault(text: string): Promise<void> {
 }
 
 const PREVIOUS_KEY = "vault-file-previous";
+const BACKUP_PREFIX = "vault-backup:";
+const MAX_ROUTINE_BACKUPS = 5;
 
-/** Keep the pre-import vault so a destructive import is recoverable. */
-export async function idbBackupCurrentVault(): Promise<void> {
-  const current = await idbGetVault();
-  if (!current) return;
+export interface VaultBackupInfo {
+  id: string;
+  at: number;
+  label: string;
+  /** Conflict losers: never auto-rotated away. */
+  protected: boolean;
+}
+
+function backupInfoFromKey(key: string): VaultBackupInfo | null {
+  if (key === PREVIOUS_KEY)
+    return { id: key, at: 0, label: "previous", protected: false };
+  if (!key.startsWith(BACKUP_PREFIX)) return null;
+  const parts = key.slice(BACKUP_PREFIX.length).split(":");
+  const at = Number(parts[0]);
+  if (!Number.isFinite(at)) return null;
+  return {
+    id: key,
+    at,
+    protected: parts[2] === "protected",
+    label: parts.slice(3).join(":") || "backup",
+  };
+}
+
+async function idbAllKeys(): Promise<string[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction(STORE).objectStore(STORE).getAllKeys();
+    req.onsuccess = () => resolve((req.result as string[]) ?? []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function idbListVaultBackups(): Promise<VaultBackupInfo[]> {
+  const keys = await idbAllKeys();
+  return keys
+    .map(backupInfoFromKey)
+    .filter((b): b is VaultBackupInfo => b !== null)
+    .sort((a, b) => b.at - a.at);
+}
+
+async function idbGetKey(key: string): Promise<string | null> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction(STORE).objectStore(STORE).get(key);
+    req.onsuccess = () => resolve((req.result as string) ?? null);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbPutKey(key: string, value: string | null): Promise<void> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE, "readwrite");
-    tx.objectStore(STORE).put(current, PREVIOUS_KEY);
+    if (value === null) tx.objectStore(STORE).delete(key);
+    else tx.objectStore(STORE).put(value, key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error ?? new Error("storage aborted"));
   });
 }
 
-/** Swap current vault with the previous-vault backup (kept before the
- *  last pull/import/replace). The current vault becomes the new
- *  previous backup, so restoring is reversible. */
-export async function idbRestorePreviousVault(): Promise<void> {
-  const previous = await new Promise<string | null>((resolve, reject) => {
-    void openDb().then((db) => {
-      const req = db.transaction(STORE).objectStore(STORE).get(PREVIOUS_KEY);
-      req.onsuccess = () => resolve((req.result as string) ?? null);
-      req.onerror = () => reject(req.error);
-    }, reject);
-  });
-  if (!previous)
-    throw new Error("No previous local vault backup found on this device.");
-  parseVaultFile(previous); // never restore a corrupt backup over a good vault
+/** Keep a timestamped backup of the current vault. Routine backups
+ *  rotate (newest 5); protected conflict losers are never auto-deleted. */
+export async function idbBackupCurrentVault(
+  label = "routine",
+  protectedBackup = false,
+): Promise<void> {
   const current = await idbGetVault();
-  await idbSetVault(previous);
+  if (!current) return;
+  const at = Date.now();
+  const rand = Math.random().toString(36).slice(2, 8);
+  const key = `${BACKUP_PREFIX}${at}:${rand}:${protectedBackup ? "protected" : "routine"}:${label}`;
+  await idbPutKey(key, current);
+  const backups = await idbListVaultBackups();
+  const routine = backups.filter((b) => !b.protected);
+  for (const old of routine.slice(MAX_ROUTINE_BACKUPS)) {
+    await idbPutKey(old.id, null);
+  }
+}
+
+export async function idbRestoreVaultBackup(id: string): Promise<void> {
+  const backup = await idbGetKey(id);
+  if (!backup) throw new Error("That local vault backup no longer exists.");
+  parseVaultFile(backup);
+  await idbBackupCurrentVault("pre-restore", false);
+  await idbSetVault(backup);
+}
+
+export async function idbDeleteVaultBackup(id: string): Promise<void> {
+  await idbPutKey(id, null);
+}
+
+/** Restore the newest local backup (legacy single-slot included). */
+export async function idbRestorePreviousVault(): Promise<void> {
+  const backups = await idbListVaultBackups();
+  if (backups.length === 0)
+    throw new Error("No previous local vault backup found on this device.");
+  await idbRestoreVaultBackup(backups[0].id);
+}
+
+const DRAFT_KEY = "vault-unsaved-draft-encrypted";
+
+export async function idbSetEncryptedDraft(text: string | null): Promise<void> {
   const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE, "readwrite");
-    if (current) tx.objectStore(STORE).put(current, PREVIOUS_KEY);
-    else tx.objectStore(STORE).delete(PREVIOUS_KEY);
+    if (text === null) tx.objectStore(STORE).delete(DRAFT_KEY);
+    else tx.objectStore(STORE).put(text, DRAFT_KEY);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error ?? new Error("storage aborted"));
+  });
+}
+export async function idbGetEncryptedDraft(): Promise<string | null> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction(STORE).objectStore(STORE).get(DRAFT_KEY);
+    req.onsuccess = () => resolve((req.result as string) ?? null);
+    req.onerror = () => reject(req.error);
   });
 }

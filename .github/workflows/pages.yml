@@ -15,7 +15,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # All tests must pass before anything is built or deployed.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Sync tests
+        run: npm run test:sync
+      - name: Unit tests
+        run: npm run test:unit
+      - name: Vault tests
+        run: npm run test:vault
+      # vault-core only: the Tauri shell needs desktop system libraries
+      # that are not worth installing on every Pages deploy.
+      - name: Rust core tests
+        run: cargo test --manifest-path crates/vault-core/Cargo.toml
   build:
+    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

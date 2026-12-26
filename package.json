@@ -40,8 +40,9 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test:sync": "esbuild tests/sync.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/sync.test.mjs && node node_modules/.cache/sync.test.mjs",
-    "test:unit": "esbuild tests/draft-dirty.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/draft-dirty.test.mjs && node node_modules/.cache/draft-dirty.test.mjs"
+    "test:unit": "esbuild tests/draft-dirty.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/draft-dirty.test.mjs && node node_modules/.cache/draft-dirty.test.mjs",
+    "test:vault": "esbuild tests/vault-web.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/vault-web.test.mjs && node node_modules/.cache/vault-web.test.mjs"
   },
   "type": "module",
-  "version": "0.8.7"
+  "version": "0.8.8"
 }

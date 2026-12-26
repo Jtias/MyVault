@@ -3,6 +3,8 @@ import {
   type FileItem,
   type FileUploadMeta,
   type Item,
+  type ReplaceVaultOptions,
+  type VaultBackupInfo,
   type VaultBackend,
 } from "./types";
 import {
@@ -11,8 +13,14 @@ import {
   generatePassword,
   idbGetVault,
   idbSetVault,
+  idbSetVaultIfMatches,
   idbBackupCurrentVault,
   idbRestorePreviousVault,
+  idbSetEncryptedDraft,
+  idbGetEncryptedDraft,
+  idbListVaultBackups,
+  idbRestoreVaultBackup,
+  idbDeleteVaultBackup,
   b64encode,
   b64decode,
 } from "./vault-web";
@@ -59,6 +67,12 @@ function checkFileSize(data: Uint8Array) {
   }
 }
 
+/** True while a native file picker is open. Mobile browsers report the
+ *  page hidden during picking; auto-lock must not fire then. */
+let filePickerOpen = false;
+export function setFilePickerOpen(open: boolean) { filePickerOpen = open; }
+export function isFilePickerOpen() { return filePickerOpen; }
+
 export const isTauri =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -96,24 +110,18 @@ class TauriBackend implements VaultBackend {
   async changePassword(current: string, next: string) {
     await this.invoke("change_password", { current, new: next });
   }
+  regenerateRecoveryKey(password: string) {
+    return this.invoke<string>("regenerate_recovery_key", { password });
+  }
   generatePassword(length: number, symbols: boolean) {
     return this.invoke<string>("generate", { length, symbols });
   }
   async exportBackup() {
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    const dest = await save({
-      defaultPath: "vault-backup.evault.json",
-      filters: [{ name: "MyVault", extensions: ["json"] }],
-    });
-    if (dest) await this.invoke("export_backup", { dest });
+    // Dialog opens on the Rust side; no path crosses from the frontend.
+    await this.invoke("export_backup");
   }
   async importBackup() {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const src = await open({
-      multiple: false,
-      filters: [{ name: "MyVault", extensions: ["json"] }],
-    });
-    if (typeof src === "string") await this.invoke("import_backup", { src });
+    return this.invoke<boolean>("import_backup");
   }
   uploadFile(meta: FileUploadMeta, data: Uint8Array) {
     checkFileSize(data);
@@ -132,27 +140,43 @@ class TauriBackend implements VaultBackend {
     return b64decode(await this.invoke<string>("get_file_data", { id }));
   }
   async downloadFile(item: FileItem) {
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    const dest = await save({ defaultPath: safeDownloadName(item.name) });
-    // Plaintext is written by Rust only to this user-chosen path.
-    if (dest) await this.invoke("download_file", { id: item.id, dest });
+    // Plaintext is written by Rust only to the path picked in the
+    // Rust-side save dialog.
+    await this.invoke("download_file", { id: item.id });
   }
   async getVaultText() {
     return this.invoke<string | null>("get_vault_text");
   }
-  async replaceVaultText(text: string) {
-    await this.invoke("replace_vault_text", { text });
+  async replaceVaultText(text: string, opts?: ReplaceVaultOptions) {
+    await this.invoke("replace_vault_text", {
+      text,
+      protectedBackup: opts?.protectedBackup ?? false,
+      backupLabel: opts?.backupLabel ?? "routine",
+    });
+  }
+  listVaultBackups() {
+    return this.invoke<VaultBackupInfo[]>("list_vault_backups");
+  }
+  async restoreVaultBackup(id: string) {
+    await this.invoke("restore_vault_backup", { id });
+  }
+  async deleteVaultBackup(id: string) {
+    await this.invoke("delete_vault_backup", { id });
   }
   async restorePreviousVault() {
     await this.invoke("restore_previous_vault");
   }
+  async saveEncryptedDraft(draftJson: string) {
+    await this.invoke("save_encrypted_draft", { draftJson });
+  }
+  loadEncryptedDraft() {
+    return this.invoke<string | null>("load_encrypted_draft");
+  }
+  async clearEncryptedDraft() {
+    await this.invoke("clear_encrypted_draft");
+  }
   async saveVaultBackupText(text: string, suggestedName: string) {
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    const dest = await save({
-      defaultPath: safeDownloadName(suggestedName),
-      filters: [{ name: "MyVault", extensions: ["json"] }],
-    });
-    if (dest) await this.invoke("save_vault_backup_text", { dest, text });
+    await this.invoke("save_vault_backup_text", { suggestedName, text });
   }
   async copyText(text: string) {
     const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
@@ -171,16 +195,27 @@ class TauriBackend implements VaultBackend {
 }
 
 // ---------------- Web / PWA backend ----------------
-class WebBackend implements VaultBackend {
+export class WebBackend implements VaultBackend {
   readonly isDesktop = false;
   private vault: WebVault | null = null;
+  /** Exact stored text this session's in-memory vault is based on.
+   *  Every persist compare-and-sets against it, so a vault replaced
+   *  meanwhile (sync pull, other tab) is never overwritten stale. */
+  private baseText: string | null = null;
 
   async vaultExists() {
     return (await idbGetVault()) !== null;
   }
   private async persist() {
     if (!this.vault) throw new Error("Vault is locked.");
-    await idbSetVault(this.vault.serialize());
+    const text = this.vault.serialize();
+    if (!(await idbSetVaultIfMatches(this.baseText, text))) {
+      await this.lock();
+      throw new Error(
+        "The vault changed on this device (sync or another tab). Locked to avoid overwriting the newer copy — unlock again.",
+      );
+    }
+    this.baseText = text;
     broadcastVaultChanged();
   }
   private requireVault(): WebVault {
@@ -193,6 +228,7 @@ class WebBackend implements VaultBackend {
     }
     const { vault, recovery } = await WebVault.create(password);
     this.vault = vault;
+    this.baseText = null;
     await this.persist();
     // Ask the browser not to evict the encrypted vault under storage
     // pressure (best effort; export backups remain essential).
@@ -204,18 +240,38 @@ class WebBackend implements VaultBackend {
     return recovery;
   }
   async unlock(password: string) {
-    const text = await idbGetVault();
-    if (!text) throw new Error("No vault found in this browser.");
-    this.vault = await WebVault.unlockPassword(parseVaultFile(text), password);
+    await this.unlockWith((text) =>
+      WebVault.unlockPassword(parseVaultFile(text), password),
+    );
   }
   async unlockRecovery(recoveryKey: string) {
-    const text = await idbGetVault();
-    if (!text) throw new Error("No vault found in this browser.");
-    this.vault = await WebVault.unlockRecovery(parseVaultFile(text), recoveryKey);
+    await this.unlockWith((text) =>
+      WebVault.unlockRecovery(parseVaultFile(text), recoveryKey),
+    );
+  }
+  /** Unlock, reloading if the stored vault is replaced while Argon2
+   *  runs (e.g. the on-open sync pull lands mid-unlock). Without this,
+   *  memory holds stale items and the next save overwrites the pull. */
+  private async unlockWith(
+    open: (text: string) => Promise<WebVault>,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const text = await idbGetVault();
+      if (!text) throw new Error("No vault found in this browser.");
+      const vault = await open(text);
+      if ((await idbGetVault()) === text) {
+        this.vault = vault;
+        this.baseText = text;
+        return;
+      }
+      vault.wipe();
+    }
+    throw new Error("The vault kept changing while unlocking. Try again.");
   }
   async lock() {
     this.vault?.wipe();
     this.vault = null;
+    this.baseText = null;
   }
   async listItems() {
     return [...this.requireVault().items];
@@ -232,7 +288,25 @@ class WebBackend implements VaultBackend {
   }
   async changePassword(current: string, next: string) {
     await this.requireVault().changePassword(current, next);
-    await this.persist();
+    try {
+      await this.persist();
+    } catch (e) {
+      await this.lock(); // memory ahead of disk: do not retry stale
+      throw e;
+    }
+  }
+  async regenerateRecoveryKey(password: string) {
+    const { recovery, undo } =
+      await this.requireVault().regenerateRecoveryKey(password);
+    try {
+      await this.persist();
+    } catch (e) {
+      // Never leave the in-memory wrap ahead of the saved file: the new
+      // key was not shown yet, so rolling back loses nothing.
+      undo();
+      throw e;
+    }
+    return recovery;
   }
   async generatePassword(length: number, symbols: boolean) {
     return generatePassword(length, symbols);
@@ -255,7 +329,10 @@ class WebBackend implements VaultBackend {
       const input = document.createElement("input");
       input.type = "file";
       input.accept = ".json,application/json";
+      setFilePickerOpen(true);
+      input.oncancel = () => { setFilePickerOpen(false); resolve(null); };
       input.onchange = async () => {
+        setFilePickerOpen(false);
         const file = input.files?.[0];
         if (file && file.size > 2 * 1024 * 1024 * 1024) {
           resolve(null);
@@ -265,12 +342,13 @@ class WebBackend implements VaultBackend {
       };
       input.click();
     });
-    if (!text) return;
+    if (!text) return false; // picker cancelled: nothing changed
     parseVaultFile(text); // validate before replacing
-    await idbBackupCurrentVault(); // keep pre-import vault recoverable
+    await idbBackupCurrentVault("pre-import"); // keep pre-import vault recoverable
     await this.lock();
     await idbSetVault(text);
     broadcastVaultChanged();
+    return true;
   }
   async uploadFile(meta: FileUploadMeta, data: Uint8Array) {
     checkFileSize(data);
@@ -303,12 +381,42 @@ class WebBackend implements VaultBackend {
   async getVaultText() {
     return idbGetVault();
   }
-  async replaceVaultText(text: string) {
+  async replaceVaultText(text: string, opts?: ReplaceVaultOptions) {
     parseVaultFile(text); // validate before replacing
-    await idbBackupCurrentVault(); // keep pre-replace vault recoverable
+    await idbBackupCurrentVault(
+      opts?.backupLabel ?? "pre-replace",
+      opts?.protectedBackup ?? false,
+    );
     await this.lock();
     await idbSetVault(text);
     broadcastVaultChanged();
+  }
+  async saveEncryptedDraft(draftJson: string) {
+    await idbSetEncryptedDraft(this.requireVault().encryptDraft(draftJson));
+  }
+  async loadEncryptedDraft() {
+    const text = await idbGetEncryptedDraft();
+    if (!text) return null;
+    try {
+      return this.requireVault().decryptDraft(text);
+    } catch {
+      await idbSetEncryptedDraft(null); // undecryptable: discard
+      return null;
+    }
+  }
+  async clearEncryptedDraft() {
+    await idbSetEncryptedDraft(null);
+  }
+  listVaultBackups() {
+    return idbListVaultBackups();
+  }
+  async restoreVaultBackup(id: string) {
+    await idbRestoreVaultBackup(id);
+    await this.lock();
+    broadcastVaultChanged();
+  }
+  async deleteVaultBackup(id: string) {
+    await idbDeleteVaultBackup(id);
   }
   async restorePreviousVault() {
     await idbRestorePreviousVault();

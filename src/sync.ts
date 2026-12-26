@@ -162,6 +162,17 @@ export function loadSyncState(settings: SyncSettings): SyncState | null {
   }
 }
 
+/** Forget the sync baseline (e.g. after importing a backup): the next
+ *  sync must ask before pushing/pulling instead of trusting recency. */
+export function clearSyncState(): void {
+  try {
+    storage()?.removeItem(STATE_KEY);
+    storage()?.removeItem(LOCAL_MODIFIED_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
 export function saveSyncState(state: SyncState): void {
   try {
     storage()?.setItem(STATE_KEY, JSON.stringify(state));
@@ -694,13 +705,65 @@ export class GitHubSyncClient {
 
 export type ConflictChoice = "keep-mine" | "use-remote" | "download-remote" | "cancel";
 
+/** Why sync is asking instead of resolving automatically. The dialog
+ *  must show `message` and default to Cancel. */
+export interface ConflictReason {
+  /** This device has never synced with this repo: the local vault may
+   *  be a brand-new empty one and the remote the real vault. Recency
+   *  must never resolve this. */
+  noBaseline: boolean;
+  /** Local and remote recovery-key wrappings differ: overwriting either
+   *  side changes which recovery key opens the vault. */
+  recoveryWrapDiffers: boolean;
+  message: string;
+}
+
+function recoveryWrapDiffers(localText: string, remoteText: string): boolean {
+  try {
+    const local = parseVaultFile(localText).wrapped_key_recovery;
+    const remote = parseVaultFile(remoteText).wrapped_key_recovery;
+    return (
+      local.nonce_b64 !== remote.nonce_b64 ||
+      local.ciphertext_b64 !== remote.ciphertext_b64
+    );
+  } catch {
+    return true; // unparsable side: never resolve silently
+  }
+}
+
+function conflictReason(noBaseline: boolean, wrapDiffers: boolean): ConflictReason {
+  const parts: string[] = [];
+  if (noBaseline)
+    parts.push(
+      "This device has no sync history for that repo, so it cannot tell " +
+        "whether this device's vault or the GitHub vault is the real one. " +
+        "A brand-new empty vault on this device must never overwrite the " +
+        "GitHub vault automatically.",
+    );
+  if (wrapDiffers)
+    parts.push(
+      "The recovery key wrapping differs between this device and GitHub " +
+        "(for example, a new recovery key was generated on one of them). " +
+        "Overwriting either side changes which recovery key opens the vault.",
+    );
+  if (parts.length === 0)
+    parts.push(
+      "Both this device and GitHub changed since the last sync, and the " +
+        "most recent version could not be determined safely — the change " +
+        "times are too close together or unknown, or conflict mode is " +
+        "set to “Ask me”.",
+    );
+  parts.push("Nothing has been overwritten. Choose what to do:");
+  return { noBaseline, recoveryWrapDiffers: wrapDiffers, message: parts.join(" ") };
+}
+
 export interface SyncDeps {
   client: GitHubSyncClient;
   settings: SyncSettings;
   /** Current local encrypted vault text, or null if none exists yet. */
   getLocalVaultText: () => Promise<string | null>;
   /** Validate + back up current local vault + replace + lock. */
-  replaceLocalVaultText: (text: string) => Promise<void>;
+  replaceLocalVaultText: (text: string, opts?: { protectedBackup?: boolean; backupLabel?: string }) => Promise<void>;
   /** Save the remote vault as a backup file without replacing local. */
   downloadRemoteBackup: (text: string) => Promise<void>;
   /** Ask before overwriting the local vault with the remote one. */
@@ -709,7 +772,10 @@ export interface SyncDeps {
   confirmForcePush: () => Promise<boolean>;
   /** Ask before pushing a very large vault. */
   confirmLargePush: (bytes: number) => Promise<boolean>;
-  onConflict: () => Promise<ConflictChoice>;
+  onConflict: (reason: ConflictReason) => Promise<ConflictChoice>;
+  /** Rechecked immediately before a pull replaces the local vault:
+   *  return false if the user started editing meanwhile. */
+  beforeReplaceLocal?: () => Promise<boolean>;
   /** Auto-sync restrictions. When set, a push/pull that is not allowed
    *  right now (e.g. push while locked, pull while editing) returns a
    *  "deferred" outcome instead of touching either side. */
@@ -809,12 +875,35 @@ async function pullRemote(
   deps: SyncDeps,
   remote: RemoteFile,
   resolution?: ResolutionContext,
+  expectedLocalHash?: string | null,
 ): Promise<SyncOutcome> {
   if (remote.text === null) throw new GitHubSyncError("Remote vault was not downloaded.");
   validateRemoteVaultText(remote.text);
+  // Last-moment recheck: editing may have started, or the local vault
+  // may have changed, while downloading/confirming. Never replace then.
+  if (deps.beforeReplaceLocal && !(await deps.beforeReplaceLocal()))
+    return {
+      action: "deferred",
+      message: "A newer vault is on GitHub. It will be pulled when you finish editing.",
+      replacedLocal: false,
+    };
+  if (expectedLocalHash !== undefined) {
+    const nowText = await deps.getLocalVaultText();
+    const nowHash = nowText === null ? null : await sha256Hex(nowText);
+    if (nowHash !== expectedLocalHash)
+      return {
+        action: "deferred",
+        message: "The local vault changed while syncing. Nothing was overwritten; sync again.",
+        replacedLocal: false,
+      };
+  }
   // replaceLocalVaultText keeps the previous (losing) local vault as a
   // local backup copy before replacing — see backend.replaceVaultText.
-  await deps.replaceLocalVaultText(remote.text);
+  await deps.replaceLocalVaultText(remote.text, {
+    // A most-recent-wins loser is protected from backup rotation.
+    protectedBackup: !!resolution,
+    backupLabel: resolution ? "conflict-loser" : "pre-pull",
+  });
   const state = loadSyncState(deps.settings);
   const remoteModifiedAt =
     resolution?.remoteModifiedAt ??
@@ -867,7 +956,8 @@ export async function syncNow(deps: SyncDeps): Promise<SyncOutcome> {
     remote !== null &&
     localHash !== null &&
     (!state ||
-      (localHash !== state.localHash && remote.sha !== state.remoteSha));
+      localHash !== state.localHash ||
+      remote.sha !== state.remoteSha);
   if (remote !== null && needContentToDecide) {
     remote = await deps.client.getRemoteFile(true);
     if (remote?.text != null) {
@@ -876,12 +966,23 @@ export async function syncNow(deps: SyncDeps): Promise<SyncOutcome> {
     }
   }
 
-  const decision = decideSync({
+  let decision = decideSync({
     localHash,
     remoteSha: remote?.sha ?? null,
     remoteHash,
     state,
   });
+
+  // A changed recovery-key wrapping must never be overwritten silently
+  // in either direction, even when only one side changed since the
+  // baseline (e.g. a regenerated recovery key). Force the ask dialog.
+  const wrapDiffers =
+    localText !== null &&
+    remote?.text != null &&
+    remoteHash !== localHash &&
+    recoveryWrapDiffers(localText, remote.text);
+  if (wrapDiffers && (decision === "push" || decision === "pull"))
+    decision = "conflict";
 
   switch (decision) {
     case "nothing-to-sync":
@@ -921,7 +1022,7 @@ export async function syncNow(deps: SyncDeps): Promise<SyncOutcome> {
       if (remote!.text === null) remote = await deps.client.getRemoteFile(true);
       if (localText !== null && !(await deps.confirmPullOverwrite()))
         return { action: "cancelled", message: "Pull cancelled.", replacedLocal: false };
-      return pullRemote(deps, remote!);
+      return pullRemote(deps, remote!, undefined, localHash);
     }
     case "conflict": {
       if (remote!.text === null) remote = await deps.client.getRemoteFile(true);
@@ -932,7 +1033,11 @@ export async function syncNow(deps: SyncDeps): Promise<SyncOutcome> {
       // previous-vault backup replaceLocalVaultText makes. Near-equal
       // or missing timestamps, and "ask" mode, fall through to the
       // conflict modal below. Locked/editing deferral still applies.
-      if (deps.settings.conflictMode !== "ask") {
+      // NEVER resolve by recency with no sync baseline (a new empty
+      // vault is always "newest") or when the recovery-key wrapping
+      // differs: those always ask.
+      const mustAsk = !state || wrapDiffers;
+      if (!mustAsk && deps.settings.conflictMode !== "ask") {
         const localModifiedAt = reliableLocalModifiedAt(state);
         const remoteModifiedAt = await deps.client.getRemoteModifiedAt();
         const winner = resolveConflictByRecency(
@@ -962,10 +1067,12 @@ export async function syncNow(deps: SyncDeps): Promise<SyncOutcome> {
                 "A newer vault is on GitHub. It will be pulled when you finish editing.",
               replacedLocal: false,
             };
-          return pullRemote(deps, remote!, context);
+          return pullRemote(deps, remote!, context, localHash);
         }
       }
-      const choice = await deps.onConflict();
+      const choice = await deps.onConflict(
+        conflictReason(!state, wrapDiffers),
+      );
       if (choice === "cancel")
         return { action: "cancelled", message: "Sync cancelled; nothing was overwritten.", replacedLocal: false };
       if (choice === "download-remote") {
@@ -979,12 +1086,35 @@ export async function syncNow(deps: SyncDeps): Promise<SyncOutcome> {
       if (choice === "use-remote") {
         if (!(await deps.confirmPullOverwrite()))
           return { action: "cancelled", message: "Pull cancelled.", replacedLocal: false };
-        return pullRemote(deps, remote!);
+        return pullRemote(deps, remote!, undefined, localHash);
       }
-      // keep-mine
-      if (!(await deps.confirmForcePush()))
-        return { action: "cancelled", message: "Push cancelled.", replacedLocal: false };
-      return pushLocal(deps, localText!, remote!.sha);
+      // keep-mine: the explicit choice IS the confirmation for this
+      // conflict (auto-sync's confirmForcePush always returns false).
+      // If the remote changed again while deciding, ask again.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const nowRemote = await deps.client.getRemoteFile(false);
+        if (!nowRemote || nowRemote.sha === remote!.sha)
+          return pushLocal(deps, localText!, remote!.sha);
+        remote = await deps.client.getRemoteFile(true);
+        if (remote?.text != null) validateRemoteVaultText(remote.text);
+        const again = await deps.onConflict({
+          noBaseline: false,
+          recoveryWrapDiffers: wrapDiffers,
+          message:
+            "The GitHub vault changed again while you were deciding. Nothing has been overwritten. Choose what to do:",
+        });
+        if (again !== "keep-mine")
+          return {
+            action: "cancelled",
+            message: "Sync cancelled; nothing was overwritten.",
+            replacedLocal: false,
+          };
+      }
+      return {
+        action: "cancelled",
+        message: "The GitHub vault kept changing. Nothing was overwritten; sync again.",
+        replacedLocal: false,
+      };
     }
   }
 }
@@ -1016,7 +1146,12 @@ export async function pullNow(deps: SyncDeps): Promise<SyncOutcome> {
     if (!(await deps.confirmPullOverwrite()))
       return { action: "cancelled", message: "Pull cancelled.", replacedLocal: false };
   }
-  return pullRemote(deps, remote);
+  return pullRemote(
+    deps,
+    remote,
+    undefined,
+    localText === null ? null : await sha256Hex(localText),
+  );
 }
 
 /** Explicit push. Still refuses to silently overwrite a remote that

@@ -7,14 +7,23 @@ import {
   useRef,
   useState,
 } from "react";
-import { backend, onVaultChangedElsewhere } from "./backend";
+import { backend, isFilePickerOpen, onVaultChangedElsewhere, setFilePickerOpen } from "./backend";
+import { confirmAction, promptAction } from "./confirm";
+import { shouldAutoLock } from "./auto-lock";
+import { validateNewPassword } from "./password-policy";
 import type { FileItem, Item, NoteItem, SecretItem } from "./types";
 import RichEditor from "./editor/RichEditor";
 import SyncPanel from "./SyncPanel";
 import { autoSync, type AutoSyncStatus } from "./auto-sync";
-import { recordLocalVaultModified, type ConflictChoice } from "./sync";
+import { clearSyncState, recordLocalVaultModified, type ConflictChoice } from "./sync";
 import { isDraftDirty, snapshotOfDraft } from "./draft-dirty";
-import { createPinLock, verifyPinLock, type PinLock } from "./pin-lock";
+import {
+  createPinLock,
+  requiresPinForSave,
+  secretDisplayLabel,
+  verifyPinLock,
+  type PinLock,
+} from "./pin-lock";
 import myVaultLogo from "./assets/myvault-logo.png";
 import {
   LockIcon,
@@ -175,7 +184,7 @@ async function maybeCompressInlineImage(file: File): Promise<File> {
     file.type !== "image/svg+xml" &&
     file.size > 1.5 * 1024 * 1024;
   if (!compressible) return file;
-  const compress = window.confirm(
+  const compress = await confirmAction(
     `This image is ${formatSize(file.size)}. Compress it before encrypting ` +
       `(max 2048px, WebP) to keep the vault smaller?\n\n` +
       `OK = compress, Cancel = keep original.`,
@@ -280,6 +289,9 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
+  const [regenPw, setRegenPw] = useState("");
+  const [newRecovery, setNewRecovery] = useState("");
+  const [savedNewRecovery, setSavedNewRecovery] = useState(false);
   const [genLen, setGenLen] = useState(20);
   const [genSymbols, setGenSymbols] = useState(true);
   const [preview, setPreview] = useState<FileItem | null>(null);
@@ -289,6 +301,7 @@ export default function App() {
     autoSync.getStatus(),
   );
   const [autoConflictOpen, setAutoConflictOpen] = useState(false);
+  const [autoConflictMessage, setAutoConflictMessage] = useState("");
   const [pinModal, setPinModal] = useState<{
     type: "open" | "set" | "change" | "remove";
     item: Item;
@@ -300,9 +313,17 @@ export default function App() {
   const pinUnlocked = useRef<Set<string>>(new Set());
   const pinAttempts = useRef<Map<string, { count: number; until: number }>>(new Map());
   const [vaultBytes, setVaultBytes] = useState<number | null>(null);
+  const [authBackups, setAuthBackups] = useState<
+    { id: string; at: number; label: string; protected: boolean }[]
+  >([]);
+  useEffect(() => {
+    if (screen === "unlock" || screen === "setup")
+      backend.listVaultBackups().then(setAuthBackups).catch(() => setAuthBackups([]));
+  }, [screen]);
   const autoConflictResolve = useRef<((c: ConflictChoice) => void) | null>(null);
   const screenRef = useRef<Screen>("loading");
   const lockTimer = useRef<number | undefined>(undefined);
+  const lastActivityAt = useRef(0);
   const itemsRef = useRef<Item[]>([]);
   itemsRef.current = items;
   const draftRef = useRef<Draft | null>(null);
@@ -319,6 +340,12 @@ export default function App() {
   };
 
   const doLock = useCallback(async () => {
+    // Preserve unsaved edits encrypted under the vault key so auto-lock
+    // (idle/hidden/pull) never discards them. Plaintext is never stored.
+    const draftToSave =
+      draftRef.current && isDraftDirty(draftRef.current, savedSnapshot.current)
+        ? JSON.stringify(draftRef.current)
+        : null;
     // Flush any pending push before locking (best effort; captured
     // permission lets it finish as the UI locks).
     void autoSync.flush("lock");
@@ -337,6 +364,8 @@ export default function App() {
     setPassword2("");
     setRecoveryInput("");
     setRecoveryToShow("");
+    setNewRecovery("");
+    setRegenPw("");
     setSavedRecovery(false);
     setQuery("");
     setTagsText("");
@@ -357,6 +386,7 @@ export default function App() {
     setVaultBytes(null);
     setScreen("unlock");
     try {
+      if (draftToSave) await backend.saveEncryptedDraft(draftToSave);
       await backend.lock();
     } catch {
       /* UI is already locked; backend session drop is best effort here */
@@ -385,9 +415,10 @@ export default function App() {
               : "Vault updated from GitHub. Unlock with your master password.",
           );
       },
-      onConflict: () =>
+      onConflict: (reason) =>
         new Promise<ConflictChoice>((resolve) => {
           autoConflictResolve.current = resolve;
+          setAutoConflictMessage(reason.message);
           setAutoConflictOpen(true);
         }),
       onNotice: (message) => flash(message),
@@ -409,30 +440,47 @@ export default function App() {
     });
   }, [screen, doLock]);
 
-  // Lock when the tab/app is hidden (background timers are throttled, so
-  // the 5-minute idle lock alone can run very late).
+  // Lock when the tab/app is hidden, web and desktop alike (Settings
+  // says so; background timers are throttled, so the 5-minute idle
+  // lock alone can run very late). File-picker suppression keeps
+  // attach/import dialogs from locking mid-pick.
   useEffect(() => {
-    if (screen !== "main" || backend.isDesktop) return;
+    if (screen !== "main") return;
     const onVisibility = () => {
-      if (document.visibilityState === "hidden") void doLock();
+      if (document.visibilityState === "hidden" && !isFilePickerOpen())
+        void doLock();
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
   }, [screen, doLock]);
 
-  // Auto-lock after inactivity while unlocked.
+  // Auto-lock after inactivity while unlocked. The timeout is backed
+  // by a wall-clock check: timers pause during OS sleep and throttle
+  // in hidden tabs, so on wake/focus/interval compare timestamps and
+  // lock if the idle limit passed while the timer was asleep.
   useEffect(() => {
     if (screen !== "main") return;
     const reset = () => {
+      lastActivityAt.current = Date.now();
       window.clearTimeout(lockTimer.current);
       lockTimer.current = window.setTimeout(doLock, AUTO_LOCK_MS);
+    };
+    const checkWallClock = () => {
+      if (shouldAutoLock(lastActivityAt.current, Date.now(), AUTO_LOCK_MS))
+        void doLock();
     };
     reset();
     const events = ["mousemove", "keydown", "click", "touchstart"] as const;
     events.forEach((e) => window.addEventListener(e, reset));
+    window.addEventListener("focus", checkWallClock);
+    document.addEventListener("visibilitychange", checkWallClock);
+    const interval = window.setInterval(checkWallClock, 15_000);
     return () => {
       window.clearTimeout(lockTimer.current);
+      window.clearInterval(interval);
       events.forEach((e) => window.removeEventListener(e, reset));
+      window.removeEventListener("focus", checkWallClock);
+      document.removeEventListener("visibilitychange", checkWallClock);
     };
   }, [screen, doLock]);
 
@@ -464,7 +512,31 @@ export default function App() {
   };
 
   const enterMain = async () => {
-    setItems(await backend.listItems());
+    const list = await backend.listItems();
+    setItems(list);
+    itemsRef.current = list;
+    // Offer to restore an unsaved draft preserved at auto-lock.
+    try {
+      const savedDraft = await backend.loadEncryptedDraft();
+      if (savedDraft) {
+        const restore = await confirmAction(
+          "You have unsaved edits from before the vault locked. Restore them?",
+        );
+        await backend.clearEncryptedDraft();
+        if (restore) {
+          const d = normalizeDraft(JSON.parse(savedDraft) as Draft);
+          const existing = itemsRef.current.find((i) => i.id === d.id);
+          savedSnapshot.current = existing
+            ? snapshotOf(normalizeDraft(existing as Draft))
+            : "";
+          setTagsText(d.tags.join(", "));
+          setDraft(d);
+          draftRef.current = d;
+        }
+      }
+    } catch {
+      /* draft recovery is best effort; vault itself is unlocked */
+    }
     setRecoveryToShow("");
     setSavedRecovery(false);
     setScreen("main");
@@ -474,8 +546,8 @@ export default function App() {
 
   const create = () =>
     run(async () => {
-      if (password.length < 10)
-        throw new Error("Use a master password of at least 10 characters.");
+      const weakPw = validateNewPassword(password);
+      if (weakPw) throw new Error(weakPw);
       if (password !== password2) throw new Error("Passwords do not match.");
       const recovery = await backend.createVault(password);
       recordLocalVaultModified();
@@ -600,6 +672,10 @@ export default function App() {
   };
 
   const persistDraft = useCallback(async (d: Draft): Promise<Draft> => {
+    if (requiresPinForSave(d, itemsRef.current.some((i) => i.id === d.id)))
+      throw new Error(
+        "Set a 4-digit PIN before saving this locked item. A PIN is not encryption — it only gates opening the item inside your unlocked vault.",
+      );
     setSaveStatus("saving");
     try {
       const attachment_ids = itemsRef.current
@@ -634,11 +710,11 @@ export default function App() {
     const exists = itemsRef.current.some((i) => i.id === d!.id);
     if (exists && snapshotOf(d) === savedSnapshot.current) return d;
     if (
-      !window.confirm(
+      !(await confirmAction(
         "Save this " +
           (d.kind === "note" ? "note" : "secret") +
           " first? Attachments are stored with the saved item, and saving syncs immediately.",
-      )
+      ))
     )
       throw new Error("Attachment cancelled — save the item first.");
     if (!d.title.trim()) {
@@ -653,12 +729,18 @@ export default function App() {
     run(async () => {
       if (!draft) return;
       if (!draft.title.trim()) throw new Error("Title is required.");
+      if (requiresPinForSave(draft, itemsRef.current.some((i) => i.id === draft.id))) {
+        openPinManage(draft);
+        return;
+      }
       if (!isDirty(draft)) return;
       await persistDraft(draft);
       flash("Saved (encrypted). Syncing now.");
     });
 
   const finishCloseDraft = () => {
+    // Closing an item re-locks its PIN gate: reopening asks again.
+    if (draftRef.current) pinUnlocked.current.delete(draftRef.current.id);
     setDraft(null);
     draftRef.current = null;
     setPendingExit(null);
@@ -748,7 +830,7 @@ export default function App() {
         children.length > 0
           ? ` Its ${children.length} attachment(s)/embedded image(s) will also be deleted.`
           : "";
-      if (!window.confirm(`Delete "${label}" permanently?${extra}`)) return;
+      if (!(await confirmAction(`Delete "${label}" permanently?${extra}`))) return;
       const list = await backend.deleteItem(item.id);
       setItems(list);
       itemsRef.current = list;
@@ -838,7 +920,7 @@ export default function App() {
 
   const renameFile = (item: FileItem) =>
     run(async () => {
-      const name = window.prompt("File name", item.name);
+      const name = await promptAction("File name", item.name);
       if (name === null || !name.trim() || name.trim() === item.name) return;
       const list = await backend.saveItem({
         ...item, name: name.trim(), updated_at: now(),
@@ -1007,20 +1089,51 @@ export default function App() {
             onClick={() =>
               run(async () => {
                 if (
-                  !window.confirm(
+                  !(await confirmAction(
                     "Importing replaces the vault on this device. The previous vault is kept as a local backup copy, but you will need the imported vault's password to open it. Continue?",
-                  )
+                  ))
                 )
                   return;
-                await backend.importBackup();
-                recordLocalVaultModified();
+                if (!(await backend.importBackup())) return;
+                clearSyncState();
                 setScreen((await backend.vaultExists()) ? "unlock" : "setup");
-                flash("Encrypted backup imported. Unlock to continue.");
+                flash("Encrypted backup imported. Unlock to continue. Sync will ask before pushing it.");
               })
             }
           >
             Import encrypted backup…
           </button>
+          {authBackups.length > 0 && (
+            <div className="auth-backups">
+              <p className="muted small">
+                Local vault backups on this device:
+              </p>
+              {authBackups.map((b) => (
+                <button
+                  key={b.id}
+                  className="link"
+                  onClick={() =>
+                    run(async () => {
+                      if (
+                        !(await confirmAction(
+                          "Restore this local vault backup? The current vault is backed up first, and you will unlock with the restored vault's password.",
+                        ))
+                      )
+                        return;
+                      await backend.restoreVaultBackup(b.id);
+                      clearSyncState();
+                      setScreen("unlock");
+                      setAuthBackups(await backend.listVaultBackups());
+                      flash("Local backup restored. Unlock with its master password.");
+                    })
+                  }
+                >
+                  Restore backup — {b.at ? new Date(b.at).toLocaleString() : "older"} ({b.label})
+                  {b.protected ? " protected" : ""}
+                </button>
+              ))}
+            </div>
+          )}
           <button
             className="link auth-link-restore"
             onClick={() => setShowSyncRestore(!showSyncRestore)}
@@ -1123,7 +1236,7 @@ export default function App() {
         <input
           key={item.id + item.tags.join(",")}
           defaultValue={item.tags.join(", ")}
-          placeholder="e.g. documents, 2026"
+         
           onBlur={(e) => saveFileTags(item, e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") (e.target as HTMLInputElement).blur();
@@ -1244,15 +1357,15 @@ export default function App() {
               onClick={() =>
                 run(async () => {
                   if (
-                    !window.confirm(
+                    !(await confirmAction(
                       "Importing replaces your current vault on this device. The previous vault is kept as a local backup copy, but you will need the imported vault's password to open it. Continue?",
-                    )
+                    ))
                   )
                     return;
-                  await backend.importBackup();
-                  recordLocalVaultModified();
+                  if (!(await backend.importBackup())) return;
+                  clearSyncState();
                   await doLock();
-                  flash("Backup imported. Unlock with its password.");
+                  flash("Backup imported. Unlock with its password. Sync will ask before pushing it.");
                 })
               }
             >
@@ -1316,8 +1429,8 @@ export default function App() {
               disabled={busy}
               onClick={() =>
                 run(async () => {
-                  if (newPw.length < 10)
-                    throw new Error("New password must be at least 10 characters.");
+                  const weakNew = validateNewPassword(newPw);
+                    if (weakNew) throw new Error(weakNew);
                   await backend.changePassword(curPw, newPw);
                   vaultChangedImmediate();
                   setCurPw("");
@@ -1329,6 +1442,71 @@ export default function App() {
               Change password
             </button>
           </div>
+
+          <h3>Recovery key</h3>
+          <p className="muted small">
+            Generate a new recovery key if yours was lost, shared, or
+            created by an older web version. Your master password and
+            items do not change. The old key stops working on this vault
+            once the new one is saved and synced; older copies or backups
+            of the vault file are unaffected and still open with the old
+            key or password.
+          </p>
+          {!newRecovery ? (
+            <div className="row">
+              <input
+                type="password" autoComplete="current-password" placeholder="Master password" value={regenPw}
+                onChange={(e) => setRegenPw(e.target.value)}
+              />
+              <button
+                disabled={busy || !regenPw}
+                onClick={() =>
+                  run(async () => {
+                    const recovery = await backend.regenerateRecoveryKey(regenPw);
+                    vaultChangedImmediate();
+                    setRegenPw("");
+                    setSavedNewRecovery(false);
+                    setNewRecovery(recovery);
+                  })
+                }
+              >
+                Generate new recovery key
+              </button>
+            </div>
+          ) : (
+            <>
+              <p className="muted small">
+                This is shown <strong>once</strong>. Store it offline,
+                somewhere safe — anyone with it can open your vault.
+              </p>
+              <div className="recovery">{newRecovery}</div>
+              <div className="row">
+                <button onClick={() => copyWithTimeout(newRecovery, "Recovery key")}>
+                  Copy recovery key
+                </button>
+              </div>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={savedNewRecovery}
+                  onChange={(e) => setSavedNewRecovery(e.target.checked)}
+                />
+                I have saved this recovery key somewhere safe.
+              </label>
+              <div className="row">
+                <button
+                  className="primary"
+                  disabled={!savedNewRecovery}
+                  onClick={() => {
+                    setNewRecovery("");
+                    flash("New recovery key saved. The old key no longer opens this vault.");
+                  }}
+                >
+                  Done
+                </button>
+              </div>
+            </>
+          )}
           <p className="muted small">
             Auto-lock after 5 minutes idle or when the app is hidden. Copied
             passwords are cleared from the clipboard after 30 seconds when
@@ -1347,7 +1525,7 @@ export default function App() {
           [
             ["all", "All"],
             ["note", "Notes"],
-            ["secret", "Locked"],
+            ["secret", "Secrets"],
             ["file", "Files"],
           ] as [Filter, string][]
         ).map(([f, label]) => (
@@ -1452,7 +1630,7 @@ export default function App() {
               </button>
               <h2>
                 {draft.title.trim() ||
-                  `${items.some((i) => i.id === draft.id) ? "Edit" : "New"} ${draft.kind === "note" ? "note" : "locked item"}`}
+                  `${items.some((i) => i.id === draft.id) ? "Edit" : "New"} ${draft.kind === "note" ? "note" : secretDisplayLabel(draft)}`}
               </h2>
               <span
                 className={draftDirty ? "unsaved-indicator topbar-unsaved" : "muted small topbar-unsaved"}
@@ -1489,7 +1667,7 @@ export default function App() {
                 Tags (comma separated)
                 <input
                   value={tagsText}
-                  placeholder="personal, ideas"
+                 
                   onChange={(e) => {
                     setTagsText(e.target.value);
                     setDraft({ ...draft, tags: parseTags(e.target.value) });
@@ -1650,8 +1828,8 @@ export default function App() {
             <h2>{pinModal.type === "open" ? "🔒 Enter PIN" : pinModal.type === "set" ? "Set 4-digit PIN" : pinModal.type === "change" ? "Change PIN" : "Remove PIN lock"}</h2>
             <p className="muted">
               {pinModal.type === "open"
-                ? "This item is locked with a PIN."
-                : "PIN lock is casual-access protection inside your unlocked vault. Your master password remains the encryption lock."}
+                ? "This item is locked with a PIN. A PIN is not encryption — it only gates opening the item inside your unlocked vault."
+                : "A PIN is not encryption. It is casual-access protection inside your unlocked vault; your master password remains the encryption lock."}
             </p>
             {(error || pinError) && <div className="error">{pinError || error}</div>}
             <label>
@@ -1706,13 +1884,7 @@ export default function App() {
         <div className="modal-overlay">
           <div className="modal card" role="dialog" aria-modal="true">
             <h2>Sync conflict</h2>
-            <p className="muted">
-              Both this device and GitHub changed since the last sync, and
-              the most recent version could not be determined safely (the
-              change times are too close together or unknown, or conflict
-              mode is set to “Ask me”). Auto-sync has overwritten nothing.
-              Choose what to do:
-            </p>
+            <p className="muted">{autoConflictMessage}</p>
             <div className="conflict-actions">
               <button
                 onClick={() => {
@@ -1743,6 +1915,7 @@ export default function App() {
                 Download GitHub's vault as a backup file, change nothing
               </button>
               <button
+                autoFocus
                 onClick={() => {
                   setAutoConflictOpen(false);
                   autoConflictResolve.current?.("cancel");
@@ -1759,7 +1932,7 @@ export default function App() {
       {preview && (
         <PreviewModal
           item={preview}
-          onClose={() => setPreview(null)}
+          onClose={() => { pinUnlocked.current.delete(preview.id); setPreview(null); }}
           onDownload={() => run(() => backend.downloadFile(preview))}
         />
       )}
@@ -1773,12 +1946,13 @@ function ReplaceButton({ onPick }: { onPick: (file: File) => void }) {
   const inputRef = useRef<HTMLInputElement>(null);
   return (
     <>
-      <button onClick={() => inputRef.current?.click()}>Replace</button>
+      <button onClick={() => { setFilePickerOpen(true); inputRef.current?.click(); }}>Replace</button>
       <input
         ref={inputRef}
         type="file"
         hidden
         onChange={(e) => {
+          setFilePickerOpen(false);
           const f = e.target.files?.[0];
           e.target.value = "";
           if (f) onPick(f);
@@ -1813,13 +1987,14 @@ function DropZone({
       }}
     >
       <span className="muted">{label}</span>
-      <button onClick={() => inputRef.current?.click()}>Choose files…</button>
+      <button onClick={() => { setFilePickerOpen(true); inputRef.current?.click(); }}>Choose files…</button>
       <input
         ref={inputRef}
         type="file"
         multiple
         hidden
         onChange={(e) => {
+          setFilePickerOpen(false);
           const files = Array.from(e.target.files ?? []);
           e.target.value = "";
           if (files.length) onFiles(files);

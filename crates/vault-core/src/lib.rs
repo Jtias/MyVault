@@ -46,6 +46,46 @@ pub const FORMAT_VERSION: u32 = 2;
 pub const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
 /// Minimum master-password length, enforced in the core (not only UI).
 pub const MIN_PASSWORD_LEN: usize = 10;
+
+/// New-password policy (create/change only; unlock is never gated, so
+/// existing passwords keep working). Mirrors src/password-policy.ts.
+pub fn validate_new_password(password: &str) -> Result<()> {
+    let chars: Vec<char> = password.chars().collect();
+    if chars.len() < MIN_PASSWORD_LEN {
+        return Err(VaultError::Crypto(
+            "password must be at least 10 characters".into(),
+        ));
+    }
+    for unit in 1..=4usize {
+        if chars.len() < unit * 3 {
+            continue;
+        }
+        if chars.iter().enumerate().all(|(i, c)| *c == chars[i % unit]) {
+            return Err(VaultError::Crypto(
+                "That password is just a repeated pattern. Choose something less predictable."
+                    .into(),
+            ));
+        }
+    }
+    const COMMON: &[&str] = &[
+        "password", "passw0rd", "qwerty", "letmein", "welcome", "admin",
+        "iloveyou", "monkey", "dragon", "football", "baseball", "sunshine",
+        "princess", "superman", "trustno1", "starwars", "whatever", "freedom",
+        "computer", "internet", "samsung", "killer", "hunter", "charlie",
+        "jordan", "michael", "shadow", "master", "secret", "vault",
+        "myvault", "changeme", "default", "login", "abc123", "123456",
+        "123456789", "12345678", "1234567", "111111", "000000", "654321",
+    ];
+    let lowered = password.to_lowercase();
+    let stripped = lowered.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let stripped = stripped.trim_end_matches(|c: char| c.is_ascii_digit());
+    if COMMON.contains(&lowered.as_str()) || COMMON.contains(&stripped) {
+        return Err(VaultError::Crypto(
+            "That password is too common. Choose something less predictable.".into(),
+        ));
+    }
+    Ok(())
+}
 /// Hostile-file bounds: a crafted vault must not exhaust memory/CPU on
 /// import or unlock.
 pub const MAX_RECORDS: usize = 100_000;
@@ -458,6 +498,7 @@ fn unwrap_vault_key(
 
 const AAD_PASSWORD_WRAP: &[u8] = b"evault-v1 wrapped-key password";
 const AAD_RECOVERY_WRAP: &[u8] = b"evault-v1 wrapped-key recovery";
+const AAD_DRAFT: &[u8] = b"evault-v1 unsaved-draft";
 fn record_aad(id: Uuid) -> Vec<u8> {
     format!("evault-v1 record {id}").into_bytes()
 }
@@ -552,11 +593,7 @@ impl UnlockedVault {
     }
 
     pub fn create_with_params(password: &str, kdf: KdfParams) -> Result<(Self, VaultFile, String)> {
-        if password.chars().count() < MIN_PASSWORD_LEN {
-            return Err(VaultError::Crypto(
-                "password must be at least 10 characters".into(),
-            ));
-        }
+        validate_new_password(password)?;
         let mut vault_key = Zeroizing::new([0u8; KEY_LEN]);
         OsRng.fill_bytes(vault_key.as_mut());
         let mut recovery_bytes = Zeroizing::new([0u8; KEY_LEN]);
@@ -661,6 +698,20 @@ impl UnlockedVault {
         })
     }
 
+    /// Encrypt an unsaved draft under the vault key (auto-lock recovery).
+    /// Returns JSON {nonce_b64, ciphertext_b64}; never plaintext.
+    pub fn encrypt_draft(&self, text: &str) -> Result<String> {
+        let (nonce_b64, ciphertext_b64) = encrypt(&self.vault_key, AAD_DRAFT, text.as_bytes())?;
+        Ok(serde_json::json!({"nonce_b64": nonce_b64, "ciphertext_b64": ciphertext_b64}).to_string())
+    }
+    pub fn decrypt_draft(&self, ciphertext: &str) -> Result<String> {
+        let v: serde_json::Value = serde_json::from_str(ciphertext)?;
+        let nonce = v.get("nonce_b64").and_then(|x| x.as_str()).ok_or(VaultError::Tampered)?;
+        let ct = v.get("ciphertext_b64").and_then(|x| x.as_str()).ok_or(VaultError::Tampered)?;
+        let pt = decrypt(&self.vault_key, AAD_DRAFT, nonce, ct)?;
+        String::from_utf8(pt.to_vec()).map_err(|_| VaultError::Tampered)
+    }
+
     pub fn items(&self) -> &[Item] {
         &self.items
     }
@@ -681,10 +732,19 @@ impl UnlockedVault {
         } else {
             self.items.push(item);
         }
-        if let Some((parent_id, doc)) = gc {
+        if let Some((parent_id, _doc)) = gc {
+            // Referenced by ANY item: a shared image survives removal
+            // from one note while another still uses it.
             let mut referenced = Vec::new();
-            if let Some(doc) = &doc {
-                collect_referenced_file_ids(doc, &mut referenced);
+            for item in &self.items {
+                let doc = match item {
+                    Item::Note { doc, .. } => doc,
+                    Item::Secret { notes_doc, .. } => notes_doc,
+                    Item::File { .. } => &None,
+                };
+                if let Some(doc) = doc {
+                    collect_referenced_file_ids(doc, &mut referenced);
+                }
             }
             let doomed: Vec<Uuid> = self
                 .items
@@ -711,17 +771,68 @@ impl UnlockedVault {
             .iter()
             .find(|i| i.id() == id)
             .ok_or(VaultError::NotFound)?;
+        // Inline files referenced by surviving items are kept/reparented.
+        let mut referenced_by: std::collections::HashMap<Uuid, Vec<Uuid>> =
+            std::collections::HashMap::new();
+        for item in &self.items {
+            let doc = match item {
+                Item::Note { doc, .. } => doc,
+                Item::Secret { notes_doc, .. } => notes_doc,
+                Item::File { .. } => &None,
+            };
+            if let Some(doc) = doc {
+                let mut refs = Vec::new();
+                collect_referenced_file_ids(doc, &mut refs);
+                for r in refs {
+                    referenced_by.entry(r).or_default().push(item.id());
+                }
+            }
+        }
+        if matches!(target, Item::File { inline: true, .. })
+            && referenced_by
+                .get(&id)
+                .map(|users| users.iter().any(|u| *u != id))
+                .unwrap_or(false)
+        {
+            return Err(VaultError::InvalidFormat(
+                "image still used in another note or locked item".into(),
+            ));
+        }
         let cascade = !matches!(target, Item::File { .. });
         let mut doomed = vec![id];
         if cascade {
-            doomed.extend(self.items.iter().filter_map(|i| match i {
-                Item::File {
-                    id: fid,
-                    parent_id: Some(p),
-                    ..
-                } if *p == id => Some(*fid),
-                _ => None,
-            }));
+            let children: Vec<Uuid> = self
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::File {
+                        id: fid,
+                        parent_id: Some(p),
+                        ..
+                    } if *p == id => Some(*fid),
+                    _ => None,
+                })
+                .collect();
+            for child in children {
+                let survivors: Vec<Uuid> = referenced_by
+                    .get(&child)
+                    .map(|users| users.iter().copied().filter(|u| *u != id).collect())
+                    .unwrap_or_default();
+                let is_inline = self.items.iter().any(|i| {
+                    matches!(i, Item::File { inline: true, .. }) && i.id() == child
+                });
+                if is_inline && !survivors.is_empty() {
+                    for item in &mut self.items {
+                        if item.id() == child {
+                            if let Item::File { parent_id, .. } = item {
+                                *parent_id = Some(survivors[0]);
+                            }
+                        }
+                    }
+                } else {
+                    doomed.push(child);
+                }
+            }
         }
         self.items.retain(|i| !doomed.contains(&i.id()));
         self.blobs.retain(|b| !doomed.contains(&b.id));
@@ -857,11 +968,7 @@ impl UnlockedVault {
     /// Re-wrap the vault key under a new master password (fresh salt).
     /// Item records and the recovery wrap are untouched.
     pub fn change_password(&mut self, current: &str, new: &str) -> Result<()> {
-        if new.chars().count() < MIN_PASSWORD_LEN {
-            return Err(VaultError::Crypto(
-                "password must be at least 10 characters".into(),
-            ));
-        }
+        validate_new_password(new)?;
         // Verify the current password actually unwraps this vault key.
         let cur_key = derive_password_key(current, &self.kdf)?;
         let unwrapped = unwrap_vault_key(&cur_key, AAD_PASSWORD_WRAP, &self.wrapped_key_password)?;
@@ -879,6 +986,37 @@ impl UnlockedVault {
         self.wrapped_key_password = wrap_vault_key(&new_key, AAD_PASSWORD_WRAP, &self.vault_key)?;
         self.kdf = new_kdf;
         Ok(())
+    }
+
+    /// Re-wrap the existing vault key under a fresh recovery key.
+    /// Requires the master password (verified against the password
+    /// wrap). Returns the new recovery key text and the previous wrap;
+    /// if persisting the regenerated vault fails, the caller must pass
+    /// the previous wrap to `restore_recovery_wrap` so a half-saved
+    /// regeneration never strands the vault. The old recovery key stops
+    /// working on files saved after this; older copies are unaffected.
+    pub fn regenerate_recovery_key(
+        &mut self,
+        password: &str,
+    ) -> Result<(String, WrappedKey)> {
+        let pw_key = derive_password_key(password, &self.kdf)?;
+        let unwrapped =
+            unwrap_vault_key(&pw_key, AAD_PASSWORD_WRAP, &self.wrapped_key_password)?;
+        if unwrapped.as_ref() != self.vault_key.as_ref() {
+            return Err(VaultError::WrongCredential);
+        }
+        let mut recovery_bytes = Zeroizing::new([0u8; KEY_LEN]);
+        OsRng.fill_bytes(recovery_bytes.as_mut());
+        let rec_key = derive_recovery_key(&recovery_bytes);
+        let wrapped = wrap_vault_key(&rec_key, AAD_RECOVERY_WRAP, &self.vault_key)?;
+        let recovery_text = encode_recovery_key(&recovery_bytes);
+        let previous = std::mem::replace(&mut self.wrapped_key_recovery, wrapped);
+        Ok((recovery_text, previous))
+    }
+
+    /// Roll back a recovery-key regeneration whose persist step failed.
+    pub fn restore_recovery_wrap(&mut self, previous: WrappedKey) {
+        self.wrapped_key_recovery = previous;
     }
 }
 
@@ -1039,6 +1177,43 @@ mod tests {
         assert_eq!(reopened.items().len(), 1);
         // Recovery key still works after password change.
         assert!(UnlockedVault::unlock_with_recovery_key(&file, &recovery).is_ok());
+    }
+
+    #[test]
+    fn draft_encrypts_and_round_trips() {
+        let (vault, _f, _r) = make();
+        let ct = vault.encrypt_draft("{\"title\":\"secret draft\"}").unwrap();
+        assert!(!ct.contains("secret draft"));
+        assert_eq!(
+            vault.decrypt_draft(&ct).unwrap(),
+            "{\"title\":\"secret draft\"}"
+        );
+    }
+
+    #[test]
+    fn regenerate_recovery_key_rewraps() {
+        let (mut vault, _f, old_recovery) = make();
+        vault.upsert(note("Keep me"));
+        // Wrong password: refused, old key still works.
+        assert!(vault.regenerate_recovery_key("wrong").is_err());
+        let file = vault.serialize().unwrap();
+        assert!(UnlockedVault::unlock_with_recovery_key(&file, &old_recovery).is_ok());
+        // Correct password: new key works, old key and items/password intact.
+        let (new_recovery, previous) = vault
+            .regenerate_recovery_key("correct horse battery staple")
+            .unwrap();
+        assert_ne!(new_recovery, old_recovery);
+        let file = vault.serialize().unwrap();
+        let reopened = UnlockedVault::unlock_with_recovery_key(&file, &new_recovery).unwrap();
+        assert_eq!(reopened.items().len(), 1);
+        assert!(UnlockedVault::unlock_with_recovery_key(&file, &old_recovery).is_err());
+        assert!(
+            UnlockedVault::unlock_with_password(&file, "correct horse battery staple").is_ok()
+        );
+        // Rollback restores the previous wrapping.
+        vault.restore_recovery_wrap(previous);
+        let file = vault.serialize().unwrap();
+        assert!(UnlockedVault::unlock_with_recovery_key(&file, &old_recovery).is_ok());
     }
 
     #[test]
@@ -1323,6 +1498,40 @@ mod tests {
     }
 
     #[test]
+    fn shared_inline_image_survives() {
+        let (mut vault, _f, _r) = make();
+        let a = note("A");
+        let a_id = a.id();
+        let b = note("B");
+        let b_id = b.id();
+        vault.upsert(a);
+        vault.upsert(b);
+        let img = vault
+            .add_file(file_meta("shared.png", Some(a_id), true), b"img")
+            .unwrap();
+        let doc = serde_json::json!({"type":"doc","content":[{"type":"vaultImage","attrs":{"fileId": img.to_string()}}]});
+        for id in [a_id, b_id] {
+            let mut n = vault.items().iter().find(|i| i.id() == id).unwrap().clone();
+            if let Item::Note { doc: d, .. } = &mut n {
+                *d = Some(doc.clone());
+            }
+            vault.upsert(n);
+        }
+        // Remove from A: B still references it.
+        let mut n = vault.items().iter().find(|i| i.id() == a_id).unwrap().clone();
+        if let Item::Note { doc: d, .. } = &mut n {
+            *d = Some(serde_json::json!({"type":"doc","content":[]}));
+        }
+        vault.upsert(n);
+        assert!(vault.items().iter().any(|i| i.id() == img));
+        vault.delete(a_id).unwrap();
+        assert!(vault.items().iter().any(|i| i.id() == img));
+        assert!(vault.delete(img).is_err());
+        vault.delete(b_id).unwrap();
+        assert!(!vault.items().iter().any(|i| i.id() == img));
+    }
+
+    #[test]
     fn gc_unreferenced_inline_image_on_upsert() {
         let (mut vault, _f, _r) = make();
         let n = note("With images");
@@ -1463,6 +1672,16 @@ mod tests {
         assert!(vault
             .change_password("correct horse battery staple", "short")
             .is_err());
+    }
+
+    #[test]
+    fn weak_new_passwords_rejected() {
+        assert!(validate_new_password("aaaaaaaaaaaa").is_err());
+        assert!(validate_new_password("abcabcabcabc").is_err());
+        assert!(validate_new_password("Password123").is_err());
+        assert!(validate_new_password("qwerty12345").is_err());
+        assert!(validate_new_password("short").is_err());
+        assert!(validate_new_password("dummy-password-1").is_ok());
     }
 
     #[test]

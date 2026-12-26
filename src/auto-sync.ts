@@ -30,6 +30,7 @@ import {
   syncNow,
   validateSettings,
   type ConflictChoice,
+  type ConflictReason,
   type SyncDeps,
   type SyncOutcome,
 } from "./sync";
@@ -232,7 +233,7 @@ export interface AutoSyncHooks {
    *  notice/toast (status in Settings reflects it). */
   onVaultReplaced: (message: string, silent?: boolean) => void;
   /** Show the conflict modal (only called unlocked + not editing). */
-  onConflict: () => Promise<ConflictChoice>;
+  onConflict: (reason: ConflictReason) => Promise<ConflictChoice>;
   /** One-off user notice (pull done, conflict waiting, auth paused). */
   onNotice: (message: string) => void;
 }
@@ -565,7 +566,7 @@ class AutoSyncController {
         client: new GitHubSyncClient(settings, loadSavedToken()),
         settings,
         getLocalVaultText: () => backend.getVaultText(),
-        replaceLocalVaultText: (text) => backend.replaceVaultText(text),
+        replaceLocalVaultText: (text, opts) => backend.replaceVaultText(text, opts),
         downloadRemoteBackup: (text) =>
           backend.saveVaultBackupText(text, "vault-remote-backup.evault.json"),
         // syncNow only reaches "pull" when local is unchanged since the
@@ -579,8 +580,11 @@ class AutoSyncController {
         // with trustworthy, clearly-apart timestamps, and the losing
         // remote version stays in repo commit history.)
         confirmForcePush: async () => false,
+        beforeReplaceLocal: async () =>
+          !(this.hooks?.getContext().editing ?? false) &&
+          !isOtherTabEditing(readTabLock(EDITING_KEY), tabId, Date.now()),
         confirmLargePush: async () => false,
-        onConflict: async () => {
+        onConflict: async (reason) => {
           const now = this.hooks?.getContext();
           if (
             !now?.unlocked ||
@@ -595,7 +599,7 @@ class AutoSyncController {
           // on every periodic/focus check. Manual Sync now (or saving
           // settings) clears the snooze and offers resolution again.
           if (this.conflictDeferred) return "cancel";
-          const choice = await this.hooks.onConflict();
+          const choice = await this.hooks.onConflict(reason);
           if (choice === "cancel") this.conflictDeferred = true;
           return choice;
         },
