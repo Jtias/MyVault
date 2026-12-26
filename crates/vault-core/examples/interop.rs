@@ -16,6 +16,7 @@ fn main() {
                 body_text: "dummy".into(),
                 tags: vec![],
                 attachment_ids: vec![],
+                pin_lock: None,
                 created_at: 1,
                 updated_at: 1,
             });
