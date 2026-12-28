@@ -1,7 +1,7 @@
 {
   "dependencies": {
     "@fontsource/inter": "^5.3.2",
-    "@noble/ciphers": "^1.2.1",
+    "@noble/ciphers": "^2.5.0",
     "@tauri-apps/api": "^2.0.0",
     "@tauri-apps/plugin-clipboard-manager": "^2.0.0",
     "@tauri-apps/plugin-dialog": "^2.0.0",
